@@ -1688,12 +1688,12 @@ test("Auxiliary turn-footer skips intervening data-plugin-row='true' rows and ma
       `<div data-history-row-id="assistant_${baseTs + 10_000}_a1" data-index="0">Reply 1</div>` +
       `<div data-history-row-id="vivid-activity/turn-time-1" data-plugin-row="true">12:00</div>` +
       `<div data-history-row-id="assistant_${baseTs + 90_000}_decoy" data-plugin-row="true">Plugin decoy</div>` +
-      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true">Usage 1</div>` +
+      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true"><div data-role="plugin-inner">Usage 1</div></div>` +
       renderTurnFooterHtml({ timing: "Worked for 4s" }) +
       `<div data-history-row-id="user_${baseTs + 20_000}_u2" data-testid="user-message">Next</div>` +
       `<div data-history-row-id="assistant_${baseTs + 25_000}_a2" data-index="1">Reply 2</div>` +
       `<div data-history-row-id="vivid-activity/turn-time-2" data-plugin-row="true">12:01</div>` +
-      `<div data-history-row-id="harness-stats/turn-usage-2" data-plugin-row="true">Usage 2</div>` +
+      `<div data-history-row-id="harness-stats/turn-usage-2" data-plugin-row="true"><div data-role="plugin-inner">Usage 2</div></div>` +
       renderTurnFooterHtml({ timing: "Worked for 6s" }) +
       renderTurnFooterHtml({ rowId: `assistant_${baseTs + 90_000}_a3`, working: "indicator" }),
     turnUsages: [
@@ -1736,8 +1736,26 @@ test("Auxiliary turn-footer skips intervening data-plugin-row='true' rows and ma
     const harnessRow = f.doc.querySelector<HTMLElement>(
       '[data-history-row-id="harness-stats/turn-usage-1"]',
     )!;
-    assert.notEqual(f.win.getComputedStyle(vividRow).display, "none");
-    assert.equal(f.win.getComputedStyle(harnessRow).display, "none");
+    const harnessInner = harnessRow.querySelector<HTMLElement>('[data-role="plugin-inner"]')!;
+    const vividStyle = f.win.getComputedStyle(vividRow);
+    const harnessStyle = f.win.getComputedStyle(harnessRow);
+    const innerStyle = f.win.getComputedStyle(harnessInner);
+
+    assert.notEqual(vividStyle.display, "none");
+    assert.notEqual(vividStyle.visibility, "hidden");
+    assert.notEqual(vividStyle.height, "0px");
+    assert.notEqual(vividStyle.pointerEvents, "none");
+
+    assert.notEqual(harnessStyle.display, "none");
+    assert.equal(harnessStyle.height, "0px");
+    assert.equal(harnessStyle.minHeight, "0px");
+    assert.equal(harnessStyle.maxHeight, "0px");
+    assert.equal(harnessStyle.overflow, "hidden");
+    assert.equal(harnessStyle.visibility, "hidden");
+    assert.equal(harnessStyle.pointerEvents, "none");
+
+    assert.equal(innerStyle.height, "0px");
+    assert.equal(innerStyle.overflow, "hidden");
   } finally {
     f.cleanup();
   }
@@ -1746,7 +1764,7 @@ test("Auxiliary turn-footer skips intervening data-plugin-row='true' rows and ma
 test("Web injects [data-harness-turn-usage-row-hide] style, cleans it up on dispose, and isolates hide-only mode when both toggles are off", async () => {
   const f1 = await turnFixture({
     chatHtml:
-      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true">Hidden on desktop</div>` +
+      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true"><div data-role="wrapper">Hidden on desktop</div></div>` +
       renderTurnFooterHtml({ rowId: "m1", messageId: "m1" }),
     turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["m1"], totalTokens: 3200 })],
     showFooter: true,
@@ -1755,14 +1773,29 @@ test("Web injects [data-harness-turn-usage-row-hide] style, cleans it up on disp
   try {
     const hideStyle = f1.doc.querySelector<HTMLStyleElement>("[data-harness-turn-usage-row-hide]");
     assert.ok(hideStyle);
+    const css = hideStyle.textContent ?? "";
+    assert.doesNotMatch(css, /display\s*:\s*none/i);
     assert.match(
-      hideStyle.textContent ?? "",
-      /\[data-history-row-id\^="harness-stats\/"\]\[data-plugin-row="true"\].*display:\s*none\s*!important/,
+      css,
+      /\[data-history-row-id\^="harness-stats\/"\]\[data-plugin-row="true"\][\s\S]*height:\s*0\s*!important/,
+    );
+    assert.match(
+      css,
+      /\[data-history-row-id\^="harness-stats\/"\]\[data-plugin-row="true"\]\s*>\s*\*[\s\S]*height:\s*0\s*!important/,
     );
     const pluginRow = f1.doc.querySelector<HTMLElement>(
       '[data-history-row-id="harness-stats/turn-usage-1"]',
     )!;
-    assert.equal(f1.win.getComputedStyle(pluginRow).display, "none");
+    const wrapper = pluginRow.querySelector<HTMLElement>('[data-role="wrapper"]')!;
+    const rowStyle = f1.win.getComputedStyle(pluginRow);
+    const wrapperStyle = f1.win.getComputedStyle(wrapper);
+    assert.notEqual(rowStyle.display, "none");
+    assert.equal(rowStyle.height, "0px");
+    assert.equal(rowStyle.visibility, "hidden");
+    assert.equal(rowStyle.pointerEvents, "none");
+    assert.equal(rowStyle.overflow, "hidden");
+    assert.equal(wrapperStyle.height, "0px");
+    assert.equal(wrapperStyle.overflow, "hidden");
     f1.dispose();
     assert.equal(f1.doc.querySelector("[data-harness-turn-usage-row-hide]"), null);
   } finally {
@@ -1771,14 +1804,16 @@ test("Web injects [data-harness-turn-usage-row-hide] style, cleans it up on disp
 
   const f2 = await turnFixture({
     chatHtml:
-      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true">Hidden even when disabled</div>` +
+      `<div data-history-row-id="harness-stats/turn-usage-1" data-plugin-row="true"><div data-role="wrapper">Hidden even when disabled</div></div>` +
       renderTurnFooterHtml({ rowId: "m1", messageId: "m1" }),
     turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["m1"], totalTokens: 3200 })],
     showFooter: false,
     showTurnUsage: false,
   });
   try {
-    assert.ok(f2.doc.querySelector("[data-harness-turn-usage-row-hide]"));
+    const hideStyle = f2.doc.querySelector<HTMLStyleElement>("[data-harness-turn-usage-row-hide]");
+    assert.ok(hideStyle);
+    assert.doesNotMatch(hideStyle.textContent ?? "", /display\s*:\s*none/i);
     assert.equal(f2.doc.querySelector("[data-harness-stats-reservation]"), null);
     assert.equal(f2.doc.querySelector("[data-harness-turn-usage-style]"), null);
     assert.equal(f2.doc.querySelector("[data-harness-stats]"), null);
@@ -1786,10 +1821,506 @@ test("Web injects [data-harness-turn-usage-row-hide] style, cleans it up on disp
     const pluginRow = f2.doc.querySelector<HTMLElement>(
       '[data-history-row-id="harness-stats/turn-usage-1"]',
     )!;
-    assert.equal(f2.win.getComputedStyle(pluginRow).display, "none");
+    const rowStyle = f2.win.getComputedStyle(pluginRow);
+    assert.notEqual(rowStyle.display, "none");
+    assert.equal(rowStyle.height, "0px");
+    assert.equal(rowStyle.visibility, "hidden");
+    assert.equal(rowStyle.pointerEvents, "none");
+    assert.equal(rowStyle.overflow, "hidden");
     f2.dispose();
     assert.equal(f2.doc.querySelector("[data-harness-turn-usage-row-hide]"), null);
   } finally {
     f2.cleanup();
+  }
+});
+
+test("Irrelevant DOM mutations do not trigger tick(false) or syncTurnUsage scans, while working-indicator removal inside turn-footer does", async () => {
+  const f = await turnFixture({
+    chatHtml:
+      `<div data-history-row-id="msg-1" data-message-id="msg-1"><div data-role="body">Hello</div></div>` +
+      renderTurnFooterHtml({ rowId: "msg-1-footer", messageId: "msg-1" }) +
+      renderTurnFooterHtml({ rowId: "msg-2", messageId: "msg-2", working: "indicator" }),
+    turnUsages: [
+      makeTurn({ turnNumber: 1, messageIds: ["msg-1"], totalTokens: 1500 }),
+      makeTurn({ turnNumber: 2, messageIds: ["msg-2"], totalTokens: 2500 }),
+    ],
+  });
+
+  const scroll = f.doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  const origDocQsa = f.doc.querySelectorAll.bind(f.doc);
+  const origScrollQsa = scroll.querySelectorAll.bind(scroll);
+  const origGcs = globalThis.getComputedStyle;
+  const origRaf = f.win.requestAnimationFrame.bind(f.win);
+
+  let relevantQsaCalls = 0;
+  let gcsCalls = 0;
+  let rafCalls = 0;
+
+  f.doc.querySelectorAll = ((selector: string) => {
+    if (selector.includes("message-input-root") || selector.includes("turn-footer")) {
+      relevantQsaCalls++;
+    }
+    return origDocQsa(selector);
+  }) as typeof f.doc.querySelectorAll;
+  scroll.querySelectorAll = ((selector: string) => {
+    if (selector.includes("turn-footer")) relevantQsaCalls++;
+    return origScrollQsa(selector);
+  }) as typeof scroll.querySelectorAll;
+  Object.defineProperty(globalThis, "getComputedStyle", {
+    configurable: true,
+    value: (el: Element) => {
+      gcsCalls++;
+      return origGcs(el);
+    },
+  });
+  f.win.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    rafCalls++;
+    return origRaf(cb);
+  }) as typeof f.win.requestAnimationFrame;
+
+  try {
+    // High-frequency irrelevant mutations across scroll container, text nodes, plugin rows, and outside DOM
+    const bodyEl = f.doc.querySelector('[data-role="body"]')!;
+    const outsideBtn = f.doc.querySelector("#outside")!;
+    const footer1 = f.doc.querySelector('[data-history-row-id="msg-1-footer"] [data-testid="turn-footer"]')!;
+    for (let i = 0; i < 20; i++) {
+      const toolRow = f.doc.createElement("div");
+      toolRow.setAttribute("data-history-row-id", `tool_1000_${i}`);
+      toolRow.textContent = `Tool output ${i}`;
+      scroll.append(toolRow);
+
+      const pluginRow = f.doc.createElement("div");
+      pluginRow.setAttribute("data-history-row-id", `vivid-activity/row-${i}`);
+      pluginRow.setAttribute("data-plugin-row", "true");
+      scroll.append(pluginRow);
+
+      bodyEl.append(f.doc.createTextNode(` token-${i}`));
+      footer1.append(f.doc.createTextNode(""));
+
+      const outsideChip = f.doc.createElement("span");
+      outsideChip.textContent = `sidebar-${i}`;
+      outsideBtn.parentElement!.append(outsideChip);
+      outsideChip.remove();
+    }
+
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.equal(rafCalls, 0);
+    assert.equal(relevantQsaCalls, 0);
+    assert.equal(gcsCalls, 0);
+
+    // Removing working indicator inside a turn-footer IS a relevant mutation and mounts turn 2's button
+    const workingIndicator = f.doc.querySelector('[data-testid="turn-working-indicator"]')!;
+    workingIndicator.remove();
+
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.equal(rafCalls, 1);
+    assert.ok(relevantQsaCalls > 0);
+    const btn2 = f.doc.querySelector('[data-history-row-id="msg-2"] [data-harness-turn-usage-button]');
+    assert.ok(btn2);
+    assert.equal(btn2.getAttribute("data-harness-turn-usage-button"), "2");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Rapid relevant mutations batch into one rAF, scroll-active debounce merges mutations and interval polls, and dispose cancels pending schedules", async () => {
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  let pollCallback: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void) => {
+    pollCallback = fn;
+    return 1 as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = (() => {
+    pollCallback = () => {};
+  }) as typeof clearInterval;
+
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-1" aria-selected="true">Agent</button>
+        <div data-testid="agent-chat-scroll">
+          ${renderTurnFooterHtml({ rowId: "m1", messageId: "m1" })}
+        </div>
+        <div><div data-testid="message-input-root"><textarea></textarea></div></div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window,
+    doc = win.document;
+
+  let nextRafId = 1;
+  const pendingRafs = new Map<number, () => void>();
+  let canceledRafCount = 0;
+  win.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    pendingRafs.set(id, () => cb(0));
+    return id;
+  }) as typeof win.requestAnimationFrame;
+  win.cancelAnimationFrame = ((id: number) => {
+    if (pendingRafs.delete(id)) canceledRafCount++;
+  }) as typeof win.cancelAnimationFrame;
+
+  const flushRafs = () => {
+    const entries = Array.from(pendingRafs.entries());
+    pendingRafs.clear();
+    for (const [, cb] of entries) cb();
+  };
+
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      return { left: 200, right: 360, top: 600, bottom: 624, width: 160, height: 24 };
+    },
+  });
+
+  const scroll = doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  const origScrollQsa = scroll.querySelectorAll.bind(scroll);
+  let syncScanCount = 0;
+  scroll.querySelectorAll = ((selector: string) => {
+    if (selector.includes("data-history-row-id") && selector.includes("turn-footer")) {
+      syncScanCount++;
+    }
+    return origScrollQsa(selector);
+  }) as typeof scroll.querySelectorAll;
+
+  let readCount = 0;
+  const turns: TurnUsage[] = [
+    makeTurn({ turnNumber: 1, messageIds: ["m1"], totalTokens: 1100 }),
+    makeTurn({ turnNumber: 2, messageIds: ["m2"], totalTokens: 2200 }),
+    makeTurn({ turnNumber: 3, messageIds: ["m3"], totalTokens: 3300 }),
+    makeTurn({ turnNumber: 4, messageIds: ["m4"], totalTokens: 4400 }),
+    makeTurn({ turnNumber: 5, messageIds: ["m5"], totalTokens: 5500 }),
+    makeTurn({ turnNumber: 6, messageIds: ["m6"], totalTokens: 6600 }),
+    makeTurn({ turnNumber: 7, messageIds: ["m7"], totalTokens: 7700 }),
+  ];
+
+  const dispose = installFooter({
+    isWeb: true,
+    hasAgent: (id) => id === "agent-1",
+    read: async () => {
+      readCount++;
+      return {
+        ...emptyStats("codex"),
+        turns: turns.length,
+        steps: turns.length,
+        turnUsages: [...turns],
+      };
+    },
+    copy: () => fullCopy,
+  });
+
+  const appendTurnRow = (id: string) => {
+    const wrap = doc.createElement("div");
+    wrap.innerHTML = renderTurnFooterHtml({ rowId: id, messageId: id });
+    scroll.append(wrap.firstElementChild!);
+  };
+
+  try {
+    await flush();
+    assert.equal(doc.querySelectorAll("[data-harness-turn-usage-button]").length, 1);
+
+    // 1. Multiple consecutive relevant mutations batch into a single rAF scan
+    syncScanCount = 0;
+    appendTurnRow("m2");
+    appendTurnRow("m3");
+    appendTurnRow("m4");
+    await flush();
+
+    assert.equal(pendingRafs.size, 1);
+    assert.equal(syncScanCount, 0);
+    assert.equal(doc.querySelectorAll("[data-harness-turn-usage-button]").length, 1);
+
+    flushRafs();
+    assert.equal(syncScanCount, 1);
+    assert.equal(doc.querySelectorAll("[data-harness-turn-usage-button]").length, 4);
+    assert.equal(
+      doc
+        .querySelector('[data-history-row-id="m4"] [data-harness-turn-usage-button]')
+        ?.getAttribute("data-harness-turn-usage-button"),
+      "4",
+    );
+
+    // 2. During active scroll, mutations and interval polls are deferred until scroll settles
+    syncScanCount = 0;
+    readCount = 0;
+    scroll.dispatchEvent(new win.Event("scroll"));
+    appendTurnRow("m5");
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    scroll.dispatchEvent(new win.Event("scroll"));
+    appendTurnRow("m6");
+    pollCallback();
+    await flush();
+
+    assert.equal(pendingRafs.size, 0);
+    assert.equal(syncScanCount, 0);
+    assert.equal(readCount, 0);
+    assert.equal(
+      doc.querySelector('[data-history-row-id="m5"] [data-harness-turn-usage-button]'),
+      null,
+    );
+    assert.equal(
+      doc.querySelector('[data-history-row-id="m6"] [data-harness-turn-usage-button]'),
+      null,
+    );
+
+    // After scroll settles (>120ms), deferred work merges into one refresh + one sync pass
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await flush();
+    assert.equal(readCount, 1);
+    assert.equal(syncScanCount, 1);
+    assert.equal(
+      doc
+        .querySelector('[data-history-row-id="m5"] [data-harness-turn-usage-button]')
+        ?.getAttribute("data-harness-turn-usage-button"),
+      "5",
+    );
+    assert.equal(
+      doc
+        .querySelector('[data-history-row-id="m6"] [data-harness-turn-usage-button]')
+        ?.getAttribute("data-harness-turn-usage-button"),
+      "6",
+    );
+
+    // 3. dispose() cancels queued rAF and scroll settle timer without throwing or leaking
+    syncScanCount = 0;
+    canceledRafCount = 0;
+    appendTurnRow("m7");
+    await flush();
+    assert.equal(pendingRafs.size, 1);
+    scroll.dispatchEvent(new win.Event("scroll"));
+    assert.equal(canceledRafCount, 1);
+    assert.equal(pendingRafs.size, 0);
+    dispose();
+
+    // Waiting past SCROLL_SETTLE_MS after dispose must not fire deferred scroll settle work
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await flush();
+    assert.equal(syncScanCount, 0);
+    assert.equal(pendingRafs.size, 0);
+  } finally {
+    dispose();
+    win.close();
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("Single pass WeakMap caches ancestor getComputedStyle calls to at most once per shared ancestor in long lists", async () => {
+  const turnCount = 12;
+  const rowsHtml: string[] = [];
+  const turnUsages: TurnUsage[] = [];
+  for (let i = 1; i <= turnCount; i++) {
+    rowsHtml.push(
+      `<div data-history-row-id="user_${1000 + i}_u${i}"><div data-testid="user-message">Prompt ${i}</div></div>`,
+      `<div data-history-row-id="harness-stats/turn-usage-${i}" data-plugin-row="true">Hidden ${i}</div>`,
+      `<div data-history-row-id="vivid-activity/turn-time-${i}" data-plugin-row="true">12:0${i % 10}</div>`,
+      renderTurnFooterHtml({ rowId: `long-msg-${i}`, messageId: `long-msg-${i}` }),
+    );
+    turnUsages.push(
+      makeTurn({
+        turnNumber: i,
+        messageIds: [`long-msg-${i}`],
+        totalTokens: i * 1000,
+      }),
+    );
+  }
+  turnUsages.push(
+    makeTurn({
+      turnNumber: turnCount + 1,
+      messageIds: [`long-msg-${turnCount + 1}`],
+      totalTokens: (turnCount + 1) * 1000,
+    }),
+  );
+
+  const f = await turnFixture({
+    chatHtml: `<div data-role="list-wrapper">${rowsHtml.join("")}</div>`,
+    turnUsages,
+  });
+
+  const pane = f.doc.querySelector<HTMLElement>('[data-testid="workspace-pane-main"]')!;
+  const scroll = f.doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  const listWrapper = f.doc.querySelector<HTMLElement>('[data-role="list-wrapper"]')!;
+  const origGcs = globalThis.getComputedStyle;
+  const counts = new Map<Element, number>();
+
+  Object.defineProperty(globalThis, "getComputedStyle", {
+    configurable: true,
+    value: (el: Element) => {
+      counts.set(el, (counts.get(el) ?? 0) + 1);
+      return origGcs(el);
+    },
+  });
+
+  try {
+    // Trigger one full tick(false) pass over all 13 assistant footers + 12 user rows + 24 plugin rows
+    const nextWrap = f.doc.createElement("div");
+    nextWrap.innerHTML = renderTurnFooterHtml({
+      rowId: `long-msg-${turnCount + 1}`,
+      messageId: `long-msg-${turnCount + 1}`,
+    });
+    listWrapper.append(nextWrap.firstElementChild!);
+
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.ok((counts.get(f.doc.body) ?? 0) <= 1, `body called ${counts.get(f.doc.body)} times`);
+    assert.ok((counts.get(pane) ?? 0) <= 1, `pane called ${counts.get(pane)} times`);
+    assert.ok((counts.get(scroll) ?? 0) <= 1, `scroll called ${counts.get(scroll)} times`);
+    assert.ok(
+      (counts.get(listWrapper) ?? 0) <= 1,
+      `listWrapper called ${counts.get(listWrapper)} times`,
+    );
+
+    // Ignored user & plugin rows should never trigger getComputedStyle
+    for (const ignored of Array.from(
+      listWrapper.querySelectorAll('[data-plugin-row="true"], [data-history-row-id^="user_"]'),
+    )) {
+      assert.equal(counts.get(ignored) ?? 0, 0);
+    }
+
+    const buttons = f.doc.querySelectorAll<HTMLButtonElement>("[data-harness-turn-usage-button]");
+    assert.equal(buttons.length, turnCount + 1);
+    for (let i = 1; i <= turnCount + 1; i++) {
+      const btn = f.doc.querySelector(
+        `[data-history-row-id="long-msg-${i}"] [data-harness-turn-usage-button]`,
+      );
+      assert.ok(btn);
+      assert.equal(btn.getAttribute("data-harness-turn-usage-button"), String(i));
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Turn usage button stays single-line compact and folds to icon-only on narrow split panes then recovers on resize", async () => {
+  let containerWidth = 380;
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-1" aria-selected="true">Agent</button>
+        <div data-testid="agent-chat-scroll">
+          ${renderTurnFooterHtml({ rowId: "narrow-1", messageId: "narrow-1" })}
+        </div>
+        <div><div data-testid="message-input-root"><textarea></textarea></div></div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window,
+    doc = win.document;
+
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      return { left: 200, right: 360, top: 600, bottom: 624, width: 160, height: 24 };
+    },
+  });
+  const scroll = doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  Object.defineProperty(scroll, "clientWidth", {
+    configurable: true,
+    get: () => containerWidth,
+  });
+
+  const dispose = installFooter({
+    isWeb: true,
+    hasAgent: (id) => id === "agent-1",
+    read: async () => ({
+      ...emptyStats("codex"),
+      turns: 1,
+      steps: 1,
+      turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["narrow-1"], totalTokens: 8400 })],
+    }),
+    copy: () => fullCopy,
+  });
+
+  try {
+    await flush();
+
+    const styleEl = doc.querySelector<HTMLStyleElement>("[data-harness-turn-usage-style]");
+    assert.ok(styleEl);
+    const css = styleEl.textContent ?? "";
+    assert.match(css, /flex-wrap:\s*nowrap\s*!important/);
+    assert.match(css, /\[data-harness-turn-usage-button\]\[data-harness-turn-usage-compact="true"\]/);
+
+    const button = doc.querySelector<HTMLButtonElement>('[data-harness-turn-usage-button="1"]')!;
+    const label = button.querySelector<HTMLElement>("[data-harness-turn-usage-label]")!;
+    assert.equal(button.style.height, "24px");
+    assert.equal(button.style.maxHeight, "24px");
+    assert.equal(button.style.minWidth, "24px");
+    assert.equal(button.style.maxWidth, "100%");
+    assert.equal(button.style.boxSizing, "border-box");
+    assert.equal(button.style.alignSelf, "center");
+    assert.equal(button.style.overflow, "hidden");
+    assert.equal(button.style.flexShrink, "1");
+    assert.match(label.style.minWidth, /^0(?:px)?$/);
+    assert.equal(label.style.overflow, "hidden");
+    assert.equal(label.style.textOverflow, "ellipsis");
+    assert.equal(label.style.whiteSpace, "nowrap");
+
+    // Narrow pane (380px <= 480px) enters compact icon-only mode
+    assert.equal(button.getAttribute("data-harness-turn-usage-compact"), "true");
+    assert.equal(win.getComputedStyle(label).display, "none");
+
+    // Dragging split pane wider to 720px restores full text display via batched resize tick
+    containerWidth = 720;
+    win.dispatchEvent(new win.Event("resize"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.equal(button.getAttribute("data-harness-turn-usage-compact"), null);
+    assert.notEqual(win.getComputedStyle(label).display, "none");
+  } finally {
+    dispose();
+    win.close();
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });

@@ -23,11 +23,15 @@ interface Rect {
   width: number;
   height: number;
 }
-interface Element {
+interface DomNode {
+  nodeType?: number;
+}
+interface Element extends DomNode {
   parentElement: Element | null;
   firstElementChild: Element | null;
   nextElementSibling: Element | null;
   isConnected: boolean;
+  clientWidth?: number;
   textContent: string | null;
   style: Record<string, string>;
   title: string;
@@ -37,6 +41,7 @@ interface Element {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
+  matches?(selector: string): boolean;
   querySelector(selector: string): Element | null;
   querySelectorAll(selector: string): ArrayLike<Element>;
   closest(selector: string): Element | null;
@@ -49,6 +54,11 @@ interface Element {
   remove(): void;
   focus(options?: { preventScroll: boolean }): void;
   addEventListener(name: string, listener: (event: DocEvent) => void): void;
+}
+interface MutationRecord {
+  target: DomNode | null;
+  addedNodes: ArrayLike<DomNode>;
+  removedNodes: ArrayLike<DomNode>;
 }
 interface DocEvent {
   target: unknown;
@@ -68,6 +78,8 @@ declare const document: {
 declare const window: {
   addEventListener(name: string, fn: () => void): void;
   removeEventListener(name: string, fn: () => void): void;
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(id: number): void;
 };
 declare function getComputedStyle(element: Element): {
   color: string;
@@ -77,11 +89,13 @@ declare function getComputedStyle(element: Element): {
 };
 declare function setInterval(callback: () => void, ms: number): number;
 declare function clearInterval(id: number): void;
+declare function setTimeout(callback: () => void, ms: number): number;
+declare function clearTimeout(id: number): void;
 declare class MutationObserver {
-  constructor(callback: () => void);
+  constructor(callback: (records: MutationRecord[]) => void);
   observe(target: Element, options: { childList: boolean; subtree: boolean }): void;
   disconnect(): void;
-  takeRecords?(): unknown[];
+  takeRecords?(): MutationRecord[];
 }
 
 export interface FooterCopy {
@@ -132,12 +146,23 @@ interface Reading {
   label: Element;
   hovered: boolean;
 }
+interface Palette {
+  foreground: string;
+  background: string;
+  muted: string;
+  border: string;
+  selected: string;
+}
 interface TurnButtonEntry {
   footerEl: Element;
   button: Element;
   label: Element;
   turn: TurnUsage;
   hovered: boolean;
+  lastBg: string;
+  lastColor: string;
+  lastState: string;
+  lastCompact: boolean;
 }
 interface Footer {
   row: Element | null;
@@ -166,29 +191,114 @@ type Popup =
       entry: TurnButtonEntry;
     };
 
-function hasDisplayNone(element: Element, stopAt?: Element | null): boolean {
-  if (typeof getComputedStyle !== "function") return false;
-  let cur: Element | null = element;
-  while (cur) {
-    if (getComputedStyle(cur)?.display === "none") return true;
-    if (cur === stopAt || cur === document.body) break;
-    cur = cur.parentElement;
+const RELEVANT_MUTATION_SELECTOR =
+  '[data-testid="message-input-root"], [data-testid="turn-footer"], [data-testid^="workspace-pane-"], [data-testid^="workspace-tab-agent_"]';
+const SCROLL_SETTLE_MS = 120;
+
+function isElementNode(node: DomNode | null | undefined): node is Element {
+  return Boolean(node && node.nodeType === 1);
+}
+
+function matchesSelector(el: Element, selector: string): boolean {
+  return typeof el.matches === "function" && el.matches(selector);
+}
+
+function isRelevantMutationNode(node: DomNode): boolean {
+  if (!isElementNode(node)) return false;
+  return (
+    matchesSelector(node, RELEVANT_MUTATION_SELECTOR) ||
+    node.querySelector(RELEVANT_MUTATION_SELECTOR) !== null
+  );
+}
+
+function hasNonPluginElementMutation(nodes: ArrayLike<DomNode>): boolean {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (!isElementNode(node)) continue;
+    if (!matchesSelector(node, "[data-harness-turn-usage-button]")) return true;
   }
   return false;
 }
 
-function isElementVisible(element: Element, stopAt?: Element | null): boolean {
+function hasRelevantMutation(records: MutationRecord[]): boolean {
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    for (let j = 0; j < record.addedNodes.length; j++) {
+      if (isRelevantMutationNode(record.addedNodes[j])) return true;
+    }
+    for (let j = 0; j < record.removedNodes.length; j++) {
+      if (isRelevantMutationNode(record.removedNodes[j])) return true;
+    }
+    if (
+      isElementNode(record.target) &&
+      record.target.closest('[data-testid="turn-footer"]') !== null &&
+      (hasNonPluginElementMutation(record.addedNodes) ||
+        hasNonPluginElementMutation(record.removedNodes))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDisplayNone(
+  element: Element,
+  stopAt?: Element | null,
+  cache?: WeakMap<Element, boolean>,
+): boolean {
+  const hasComputedStyle = typeof getComputedStyle === "function";
+  const boundary = cache ? document.body : stopAt;
+  const visited: Element[] = [];
+  let cur: Element | null = element;
+  let result = false;
+  while (cur) {
+    if (cache) {
+      const cached = cache.get(cur);
+      if (cached !== undefined) {
+        result = cached;
+        break;
+      }
+      visited.push(cur);
+    }
+    if (
+      cur.style?.display === "none" ||
+      (hasComputedStyle && getComputedStyle(cur)?.display === "none")
+    ) {
+      result = true;
+      break;
+    }
+    if (cur === boundary || cur === document.body) break;
+    cur = cur.parentElement;
+  }
+  if (cache && visited.length > 0) {
+    for (let i = 0; i < visited.length; i++) {
+      cache.set(visited[i], result);
+    }
+  }
+  return result;
+}
+
+function isElementVisible(
+  element: Element,
+  stopAt?: Element | null,
+  cache?: WeakMap<Element, boolean>,
+): boolean {
   return (
     element.isConnected &&
-    element.getClientRects().length > 0 &&
     !element.closest('[hidden], [aria-hidden="true"], [inert]') &&
-    !hasDisplayNone(element, stopAt)
+    !hasDisplayNone(element, stopAt, cache) &&
+    element.getClientRects().length > 0
   );
 }
 
-const visible = (element: Element) => isElementVisible(element);
+const visible = (element: Element, cache?: WeakMap<Element, boolean>) =>
+  isElementVisible(element, null, cache);
 
-function findChatContainer(root: Element, pane: Element | null): Element | null {
+function findChatContainer(
+  root: Element,
+  pane: Element | null,
+  cache?: WeakMap<Element, boolean>,
+): Element | null {
   const ancestors: Element[] = [];
   let node: Element | null = root.parentElement;
   while (node) {
@@ -202,13 +312,13 @@ function findChatContainer(root: Element, pane: Element | null): Element | null 
   for (const ancestor of ancestors) {
     const scroll = Array.from(
       ancestor.querySelectorAll('[data-testid="agent-chat-scroll"]'),
-    ).find((el) => isElementVisible(el, pane));
+    ).find((el) => isElementVisible(el, pane, cache));
     if (scroll) return scroll;
   }
   for (const ancestor of ancestors) {
     const turnFooter = Array.from(
       ancestor.querySelectorAll('[data-testid="turn-footer"]'),
-    ).find((el) => isElementVisible(el, pane));
+    ).find((el) => isElementVisible(el, pane, cache));
     if (turnFooter) return ancestor;
   }
   return pane;
@@ -342,17 +452,19 @@ function matchTurnsToFooters(
   container: Element,
   turns: TurnUsage[],
   previousMatched?: Map<Element, TurnUsage>,
+  displayNoneCache?: WeakMap<Element, boolean>,
 ): { matched: Map<Element, TurnUsage>; working: Element[] } {
   const matched = new Map<Element, TurnUsage>();
   const working: Element[] = [];
   const candidates: FooterCandidate[] = [];
   let recentRows: Element[] = [];
+  let seenVisibleIndexed = false;
   const nodes = Array.from(
     container.querySelectorAll('[data-history-row-id], [data-testid="turn-footer"]'),
   );
   for (const el of nodes) {
-    if (hasDisplayNone(el, container)) continue;
     if (el.getAttribute("data-testid") === "turn-footer") {
+      if (hasDisplayNone(el, container, displayNoneCache)) continue;
       if (isWorkingFooter(el)) {
         working.push(el);
         recentRows = [];
@@ -360,6 +472,8 @@ function matchTurnsToFooters(
       }
       const row = el.closest("[data-history-row-id]");
       const isAuxiliary = !row;
+      const isVirtualized = Boolean(row?.hasAttribute("data-index"));
+      if (isVirtualized) seenVisibleIndexed = true;
       const fallbackRows: RowRef[] = [];
       if (isAuxiliary) {
         for (let r = recentRows.length - 1; r >= 0; r--) {
@@ -377,10 +491,15 @@ function matchTurnsToFooters(
         messageId: row?.getAttribute("data-message-id") ?? null,
         fallbackRows,
         isAuxiliary,
-        isVirtualized: Boolean(row?.hasAttribute("data-index")),
+        isVirtualized,
       });
       recentRows = [];
     } else if (el.hasAttribute("data-history-row-id")) {
+      if (isIgnoredHistoryRow(el)) continue;
+      if (hasDisplayNone(el, container, displayNoneCache)) continue;
+      if (!seenVisibleIndexed && el.hasAttribute("data-index")) {
+        seenVisibleIndexed = true;
+      }
       recentRows.push(el);
     }
   }
@@ -480,9 +599,11 @@ function matchTurnsToFooters(
     }
   }
 
-  const hasVirtualization = Array.from(container.querySelectorAll("[data-index]")).some(
-    (el) => !hasDisplayNone(el, container),
-  );
+  const hasVirtualization =
+    seenVisibleIndexed ||
+    Array.from(container.querySelectorAll("[data-index]")).some(
+      (el) => !hasDisplayNone(el, container, displayNoneCache),
+    );
 
   // Pass 3 / 4: unified trailing alignment (idle) and working-turn protection
   if (working.length === 0) {
@@ -611,7 +732,28 @@ export function installFooter(options: Options): () => void {
   if (!options.isWeb || typeof document === "undefined") return () => {};
   const pluginRowHideStyle = element(
     "style",
-    '[data-history-row-id^="harness-stats/"][data-plugin-row="true"] { display: none !important; }',
+    [
+      '[data-history-row-id^="harness-stats/"][data-plugin-row="true"] {',
+      "  height: 0 !important;",
+      "  min-height: 0 !important;",
+      "  max-height: 0 !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  border: 0 !important;",
+      "  overflow: hidden !important;",
+      "  visibility: hidden !important;",
+      "  pointer-events: none !important;",
+      "}",
+      '[data-history-row-id^="harness-stats/"][data-plugin-row="true"] > * {',
+      "  height: 0 !important;",
+      "  min-height: 0 !important;",
+      "  max-height: 0 !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  border: 0 !important;",
+      "  overflow: hidden !important;",
+      "}",
+    ].join("\n"),
   );
   pluginRowHideStyle.setAttribute("data-harness-turn-usage-row-hide", "");
   document.body.append(pluginRowHideStyle);
@@ -626,6 +768,12 @@ export function installFooter(options: Options): () => void {
     popup: Popup | null = null,
     nextId = 0;
   let observer: MutationObserver | null = null;
+  let scrollActive = false;
+  let pendingMutationTick = false;
+  let pendingRefreshTick = false;
+  let rafId: number | null = null;
+  let fallbackRafTimer: number | null = null;
+  let scrollSettleTimer: number | null = null;
 
   function withMutationGuard<T>(fn: () => T): T {
     const nested = mutating;
@@ -655,13 +803,31 @@ export function installFooter(options: Options): () => void {
   if (showTurnUsage) {
     turnUsageStyle = element(
       "style",
-      "@media (max-width: 480px) { [data-harness-turn-usage-button] { width: 24px !important; padding: 0 !important; justify-content: center !important; } [data-harness-turn-usage-button] [data-harness-turn-usage-label] { display: none !important; } }",
+      [
+        '[data-harness-turn-usage-button][data-harness-turn-usage-compact="true"] {',
+        "  width: 24px !important;",
+        "  padding: 0 !important;",
+        "  justify-content: center !important;",
+        "}",
+        '[data-harness-turn-usage-button][data-harness-turn-usage-compact="true"] [data-harness-turn-usage-label] {',
+        "  display: none !important;",
+        "}",
+        "@media (max-width: 480px) {",
+        "  [data-harness-turn-usage-button] { width: 24px !important; padding: 0 !important; justify-content: center !important; }",
+        "  [data-harness-turn-usage-button] [data-harness-turn-usage-label] { display: none !important; }",
+        "}",
+        '[data-testid="turn-footer"]:has(> [data-harness-turn-usage-button]),',
+        '[data-testid="turn-footer"] :has(> [data-harness-turn-usage-button]) {',
+        "  flex-wrap: nowrap !important;",
+        "  min-width: 0;",
+        "}",
+      ].join("\n"),
     );
     turnUsageStyle.setAttribute("data-harness-turn-usage-style", "");
     document.body.append(turnUsageStyle);
   }
 
-  function palette(root: Element) {
+  function palette(root: Element): Palette {
     const theme = options.theme?.();
     return theme
       ? {
@@ -704,9 +870,15 @@ export function installFooter(options: Options): () => void {
       (stats.cost ? ` · ${formatUsd(stats.cost.totalUsd, "detail")}` : "");
     return { label, title: `${label}\n${detail}` };
   }
-  function paintTurnButton(footer: Footer, entry: TurnButtonEntry) {
-    const theme = palette(footer.root);
-    const copy = options.copy();
+  function paintTurnButton(
+    footer: Footer,
+    entry: TurnButtonEntry,
+    precomputedTheme?: Palette,
+    precomputedCopy?: FooterCopy,
+    compact?: boolean,
+  ) {
+    const theme = precomputedTheme ?? palette(footer.root);
+    const copy = precomputedCopy ?? options.copy();
     const baseTriggerText = formatTurnConsumed(copy, entry.turn);
     const triggerText = entry.turn.cost
       ? `${baseTriggerText} · ${formatUsd(entry.turn.cost.totalUsd, "compact")}`
@@ -727,9 +899,26 @@ export function installFooter(options: Options): () => void {
         ? `${triggerText}\n${formatExactTokens(entry.turn.totalTokens)} tok · ${formatUsd(entry.turn.cost.totalUsd, "detail")}`
         : `${triggerText}\n${formatExactTokens(entry.turn.totalTokens)} tok`;
     if (entry.button.title !== nextTitle) entry.button.title = nextTitle;
-    entry.button.style.background = highlighted ? theme.selected : "transparent";
-    entry.button.style.color = highlighted ? theme.foreground : theme.muted;
-    entry.button.setAttribute("data-state", open ? "open" : "closed");
+    const nextBg = highlighted ? theme.selected : "transparent";
+    if (entry.lastBg !== nextBg) {
+      entry.button.style.background = nextBg;
+      entry.lastBg = nextBg;
+    }
+    const nextColor = highlighted ? theme.foreground : theme.muted;
+    if (entry.lastColor !== nextColor) {
+      entry.button.style.color = nextColor;
+      entry.lastColor = nextColor;
+    }
+    const nextState = open ? "open" : "closed";
+    if (entry.lastState !== nextState) {
+      entry.button.setAttribute("data-state", nextState);
+      entry.lastState = nextState;
+    }
+    if (compact !== undefined && entry.lastCompact !== compact) {
+      if (compact) entry.button.setAttribute("data-harness-turn-usage-compact", "true");
+      else entry.button.removeAttribute("data-harness-turn-usage-compact");
+      entry.lastCompact = compact;
+    }
   }
   function close(restoreFocus = false) {
     if (!popup) return;
@@ -1313,24 +1502,35 @@ export function installFooter(options: Options): () => void {
     renderPopup();
     panel.focus({ preventScroll: true });
   }
-  function createTurnButton(footer: Footer, footerEl: Element, turn: TurnUsage): TurnButtonEntry {
+  function createTurnButton(
+    footer: Footer,
+    footerEl: Element,
+    turn: TurnUsage,
+    theme: Palette,
+  ): TurnButtonEntry {
     const button = element("button", undefined, {
       display: "inline-flex",
       alignItems: "center",
+      alignSelf: "center",
       gap: "5px",
       height: "24px",
+      maxHeight: "24px",
+      minWidth: "24px",
+      maxWidth: "100%",
+      boxSizing: "border-box",
+      overflow: "hidden",
       padding: "0 6px",
       margin: "0",
       border: "0",
       borderRadius: "6px",
       background: "transparent",
-      color: palette(footer.root).muted,
+      color: theme.muted,
       fontSize: "12px",
       lineHeight: "18px",
       fontFamily: "inherit",
       fontVariantNumeric: "tabular-nums",
       whiteSpace: "nowrap",
-      flexShrink: "0",
+      flexShrink: "1",
       cursor: "pointer",
       userSelect: "none",
     });
@@ -1341,7 +1541,12 @@ export function installFooter(options: Options): () => void {
     button.setAttribute("data-state", "closed");
     const icon = glyph("usage", 14);
     icon.style.flexShrink = "0";
-    const label = element("span");
+    const label = element("span", undefined, {
+      minWidth: "0",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    });
     label.setAttribute("data-harness-turn-usage-label", "");
     button.append(icon, label);
     const entry: TurnButtonEntry = {
@@ -1350,6 +1555,10 @@ export function installFooter(options: Options): () => void {
       label,
       turn,
       hovered: false,
+      lastBg: "transparent",
+      lastColor: theme.muted,
+      lastState: "closed",
+      lastCompact: false,
     };
     button.addEventListener("click", () => toggleTurnUsage(footer, entry));
     button.addEventListener("mouseenter", () => {
@@ -1362,10 +1571,11 @@ export function installFooter(options: Options): () => void {
     });
     return entry;
   }
-  function syncTurnUsage(footer: Footer) {
+  function syncTurnUsage(footer: Footer, displayNoneCache?: WeakMap<Element, boolean>) {
     if (!showTurnUsage) return;
     withMutationGuard(() => {
-      const container = findChatContainer(footer.root, footer.pane);
+      const cache = displayNoneCache ?? new WeakMap<Element, boolean>();
+      const container = findChatContainer(footer.root, footer.pane, cache);
       const stats = footer.stats;
       const turns =
         stats && stats.source === "session"
@@ -1384,7 +1594,12 @@ export function installFooter(options: Options): () => void {
       for (const [footerEl, entry] of footer.turnButtons) {
         previousMatched.set(footerEl, entry.turn);
       }
-      const { matched, working } = matchTurnsToFooters(container, turns, previousMatched);
+      const { matched, working } = matchTurnsToFooters(container, turns, previousMatched, cache);
+
+      const containerWidth = container.clientWidth ?? 0;
+      const compact = containerWidth > 0 && containerWidth <= 480;
+      const theme = matched.size > 0 ? palette(footer.root) : null;
+      const copy = matched.size > 0 ? options.copy() : null;
 
       for (const workingEl of working) {
         const stale = footer.turnButtons.get(workingEl);
@@ -1405,20 +1620,27 @@ export function installFooter(options: Options): () => void {
         }
       }
 
-      for (const [footerEl, turn] of matched) {
-        let entry = footer.turnButtons.get(footerEl);
-        if (!entry) {
-          entry = createTurnButton(footer, footerEl, turn);
-          footer.turnButtons.set(footerEl, entry);
-        } else {
-          entry.turn = turn;
+      if (theme && copy) {
+        for (const [footerEl, turn] of matched) {
+          let entry = footer.turnButtons.get(footerEl);
+          if (!entry) {
+            entry = createTurnButton(footer, footerEl, turn, theme);
+            footer.turnButtons.set(footerEl, entry);
+          } else {
+            entry.turn = turn;
+          }
+          mountTurnButton(footerEl, entry.button);
+          paintTurnButton(footer, entry, theme, copy, compact);
         }
-        mountTurnButton(footerEl, entry.button);
-        paintTurnButton(footer, entry);
       }
     });
   }
-  function create(root: Element, pane: Element | null, agentId: string): Footer {
+  function create(
+    root: Element,
+    pane: Element | null,
+    agentId: string,
+    displayNoneCache?: WeakMap<Element, boolean>,
+  ): Footer {
     let row: Element | null = null;
     let activity: Reading | null = null;
     let usage: Reading | null = null;
@@ -1513,11 +1735,11 @@ export function installFooter(options: Options): () => void {
       });
     }
     const cached = options.peek?.(agentId);
-    if (cached) paint(footer, cached);
+    if (cached) paint(footer, cached, displayNoneCache);
     else if (footer.row) footer.row.style.visibility = "hidden";
     return footer;
   }
-  function paint(footer: Footer, stats: Stats) {
+  function paint(footer: Footer, stats: Stats, displayNoneCache?: WeakMap<Element, boolean>) {
     const copy = options.copy();
     footer.stats = stats;
     footer.error = stats.source === "session" ? null : copy[stats.source];
@@ -1547,7 +1769,7 @@ export function installFooter(options: Options): () => void {
         }
       });
     }
-    syncTurnUsage(footer);
+    syncTurnUsage(footer, displayNoneCache);
   }
   function removeFooterState(root: Element, footer: Footer) {
     if (popup?.footer === footer) close();
@@ -1584,13 +1806,48 @@ export function installFooter(options: Options): () => void {
       if (popup?.footer === footer) renderPopup();
     }
   }
-  function tick(refresh = true) {
+  function cancelScheduledTick() {
+    if (rafId !== null) {
+      if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
+      rafId = null;
+    }
+    if (fallbackRafTimer !== null) {
+      clearTimeout(fallbackRafTimer);
+      fallbackRafTimer = null;
+    }
+  }
+  function flushScheduledTick() {
+    cancelScheduledTick();
+    const refresh = pendingRefreshTick;
+    pendingMutationTick = false;
+    pendingRefreshTick = false;
     if (disposed || document.hidden) return;
+    tick(refresh);
+  }
+  function scheduleMutationTick() {
+    if (disposed) return;
+    pendingMutationTick = true;
+    if (scrollActive) return;
+    if (rafId !== null || fallbackRafTimer !== null) return;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(flushScheduledTick);
+    } else {
+      fallbackRafTimer = setTimeout(flushScheduledTick, 16);
+    }
+  }
+  function tick(refresh = true) {
+    cancelScheduledTick();
+    pendingMutationTick = false;
+    pendingRefreshTick = false;
+    if (disposed || document.hidden) return;
+    const displayNoneCache = new WeakMap<Element, boolean>();
     const active = new Set<Element>();
     for (const root of Array.from(
       document.querySelectorAll('[data-testid="message-input-root"]'),
     )) {
-      if (!visible(root)) continue;
+      if (!isElementVisible(root, null, displayNoneCache)) continue;
       const pane = root.closest('[data-testid^="workspace-pane-"]');
       const tab = pane?.querySelector(
         '[data-testid^="workspace-tab-agent_"][aria-selected="true"]',
@@ -1610,11 +1867,11 @@ export function installFooter(options: Options): () => void {
       }
       const created = !footer;
       if (!footer) {
-        footer = create(root, pane, agentId);
+        footer = create(root, pane, agentId, displayNoneCache);
         footers.set(root, footer);
       }
       if (refresh || created) void update(footer);
-      else if (showTurnUsage && footer.stats) syncTurnUsage(footer);
+      else if (showTurnUsage && footer.stats) syncTurnUsage(footer, displayNoneCache);
     }
     for (const [root, footer] of footers)
       if (!active.has(root)) removeFooterState(root, footer);
@@ -1629,32 +1886,76 @@ export function installFooter(options: Options): () => void {
       close(true);
     }
   };
+  const onScroll = (event: DocEvent) => {
+    if (disposed) return;
+    if (popup && popup.panel.contains(event.target)) return;
+    if (popup) position();
+    scrollActive = true;
+    cancelScheduledTick();
+    if (scrollSettleTimer !== null) {
+      clearTimeout(scrollSettleTimer);
+    }
+    scrollSettleTimer = setTimeout(() => {
+      scrollSettleTimer = null;
+      scrollActive = false;
+      if (disposed) return;
+      if (pendingMutationTick || pendingRefreshTick) {
+        flushScheduledTick();
+      }
+    }, SCROLL_SETTLE_MS);
+  };
+  const onResize = () => {
+    if (disposed) return;
+    if (popup) position();
+    if (showTurnUsage && footers.size > 0) scheduleMutationTick();
+  };
   document.addEventListener("pointerdown", outside, true);
   document.addEventListener("click", outside, true);
   document.addEventListener("keydown", keydown);
-  document.addEventListener("scroll", position, true);
-  window.addEventListener("resize", position);
-  observer = new MutationObserver(() => {
+  document.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", onResize);
+  observer = new MutationObserver((records) => {
     if (disposed || mutating) return;
-    tick(false);
+    if (pendingMutationTick || pendingRefreshTick) return;
+    if (!hasRelevantMutation(records)) return;
+    scheduleMutationTick();
   });
   observer.observe(document.body, { childList: true, subtree: true });
-  const timer = setInterval(() => tick(), 2000);
+  const timer = setInterval(() => {
+    if (disposed || document.hidden) return;
+    if (scrollActive) {
+      pendingRefreshTick = true;
+      return;
+    }
+    tick(true);
+  }, 2000);
   tick();
   const removeTheme = options.subscribeTheme?.(() => {
     withMutationGuard(() => {
+      const copy = options.copy();
       for (const footer of footers.values()) {
+        const theme = palette(footer.root);
         if (footer.row) {
-          footer.row.style.color = palette(footer.root).muted;
+          footer.row.style.color = theme.muted;
           paintButtons(footer);
         }
-        for (const entry of footer.turnButtons.values()) paintTurnButton(footer, entry);
+        for (const entry of footer.turnButtons.values()) {
+          paintTurnButton(footer, entry, theme, copy);
+        }
       }
     });
     renderPopup();
   });
   return () => {
     disposed = true;
+    cancelScheduledTick();
+    if (scrollSettleTimer !== null) {
+      clearTimeout(scrollSettleTimer);
+      scrollSettleTimer = null;
+    }
+    scrollActive = false;
+    pendingMutationTick = false;
+    pendingRefreshTick = false;
     clearInterval(timer);
     observer?.disconnect();
     removeTheme?.();
@@ -1665,8 +1966,8 @@ export function installFooter(options: Options): () => void {
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("click", outside, true);
     document.removeEventListener("keydown", keydown);
-    document.removeEventListener("scroll", position, true);
-    window.removeEventListener("resize", position);
+    document.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", onResize);
     for (const footer of footers.values()) {
       footer.row?.remove();
       for (const entry of footer.turnButtons.values()) entry.button.remove();
