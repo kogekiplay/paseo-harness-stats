@@ -1,20 +1,23 @@
-import { useSettings, useTranslation } from "@getpaseo/plugin/client";
+import { useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   SettingsCard,
   SettingsRow,
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { preferences, type HarnessPreferences } from "../shared/preferences";
+import type { HarnessPreferences } from "../shared/preferences";
+import { useHostSync } from "./host-sync";
 import { messages } from "./messages";
+import { setPreferences } from "./preferences";
 
-export function HarnessSettings() {
-  const settings = useSettings(preferences);
+export function HarnessSettings(props?: Partial<PluginSurfaceProps>) {
+  const settings = useHostSync(props?.theme);
   const { t } = useTranslation(messages);
-  function save(patch: Partial<HarnessPreferences>) {
+  async function save(patch: Partial<HarnessPreferences>) {
     if (settings.status !== "ready" || settings.saving) return;
     const values = { ...settings.values, ...patch };
-    void settings.save(values, settings.revision);
+    const saved = await settings.save(values, settings.revision);
+    if (saved !== false) setPreferences(values);
   }
   return (
     <SettingsCard>
@@ -25,7 +28,9 @@ export function HarnessSettings() {
             hint={t("settingsEnabledHint")}
             value={settings.values.enabled}
             disabled={settings.saving}
-            onValueChange={(value) => save({ enabled: value })}
+            onValueChange={(value) => {
+              void save({ enabled: value });
+            }}
             testID="harness-stats-enabled"
           />
           <SettingsSwitch
@@ -33,7 +38,9 @@ export function HarnessSettings() {
             hint={t("settingsTurnUsageEnabledHint")}
             value={settings.values.turnUsageEnabled}
             disabled={settings.saving}
-            onValueChange={(value) => save({ turnUsageEnabled: value })}
+            onValueChange={(value) => {
+              void save({ turnUsageEnabled: value });
+            }}
             testID="harness-stats-turn-usage-enabled"
           />
           <SettingsSelect
@@ -45,7 +52,9 @@ export function HarnessSettings() {
               { value: "footer", label: t("settingsFooter") },
               { value: "track", label: t("settingsTrack") },
             ]}
-            onValueChange={(value) => save({ mobilePlacement: value })}
+            onValueChange={(value) => {
+              void save({ mobilePlacement: value });
+            }}
             testID="harness-stats-mobile-placement"
           />
         </>

@@ -159,16 +159,15 @@ export function formatExactTokens(value: number): string {
 }
 
 export function formatTokens(value: number): string {
-  const divisor = value >= 1e9 ? 1e9 : value >= 1e6 ? 1e6 : value >= 1e3 ? 1e3 : 1;
-  return divisor === 1
-    ? String(value)
-    : `${Number((value / divisor).toFixed(1))}${divisor === 1e9 ? "B" : divisor === 1e6 ? "M" : "K"}`;
+  if (value < 1e3 || Number.isNaN(value)) return String(value);
+  const divisor = value >= 999_950_000 ? 1e9 : value >= 999_950 ? 1e6 : 1e3;
+  return `${Math.round(value / (divisor / 10)) / 10}${divisor === 1e9 ? "B" : divisor === 1e6 ? "M" : "K"}`;
 }
 
 export function formatDuration(ms: number | null, locale = "en"): string {
   if (ms === null) return "—";
   const zh = locale.startsWith("zh");
-  if (ms < 60_000) return `${Number((ms / 1000).toFixed(1))}${zh ? "秒" : " s"}`;
+  if (ms < 59_950) return `${Math.round(ms / 100) / 10}${zh ? "秒" : " s"}`;
   const seconds = Math.round(ms / 1000);
   return zh
     ? `${Math.floor(seconds / 60)}分${seconds % 60}秒`

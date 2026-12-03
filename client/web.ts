@@ -1,18 +1,16 @@
-import { formatRatePerMillion, formatUsd } from "../shared/pricing";
-import {
-  averageTtft,
-  cachePercent,
-  formatDuration,
-  formatExactTokens,
-  formatTokens,
-  speed,
-  totalTokens,
-  turnCachePercent,
-  type CostBreakdown,
-  type Stats,
-  type TurnUsage,
-} from "../shared/stats";
+import { speed, type Stats, type TurnUsage } from "../shared/stats";
 import type { PluginTheme } from "@getpaseo/plugin";
+import {
+  matchTurns,
+  type CandidateRowSnapshot,
+  type RowRef,
+} from "./turn-matcher";
+import {
+  buildSessionActivityRows,
+  buildSessionUsageModel,
+  buildTurnBreakdownModel,
+  type CostSummaryModel,
+} from "./view-models";
 
 // Desktop-only adapter. Keep browser globals here so the native entry stays portable.
 interface Rect {
@@ -56,6 +54,8 @@ interface Element extends DomNode {
   addEventListener(name: string, listener: (event: DocEvent) => void): void;
 }
 interface MutationRecord {
+  type?: string;
+  attributeName?: string | null;
   target: DomNode | null;
   addedNodes: ArrayLike<DomNode>;
   removedNodes: ArrayLike<DomNode>;
@@ -93,7 +93,15 @@ declare function setTimeout(callback: () => void, ms: number): number;
 declare function clearTimeout(id: number): void;
 declare class MutationObserver {
   constructor(callback: (records: MutationRecord[]) => void);
-  observe(target: Element, options: { childList: boolean; subtree: boolean }): void;
+  observe(
+    target: Element,
+    options: {
+      childList: boolean;
+      subtree: boolean;
+      attributes?: boolean;
+      attributeFilter?: string[];
+    },
+  ): void;
   disconnect(): void;
   takeRecords?(): MutationRecord[];
 }
@@ -134,6 +142,7 @@ interface Options {
   showFooter?: boolean;
   showTurnUsage?: boolean;
   hasAgent(id: string): boolean;
+  subscribeAgents?(listener: () => void): () => void;
   read(id: string): Promise<Stats>;
   copy(): FooterCopy;
   peek?(id: string): Stats | undefined;
@@ -173,6 +182,7 @@ interface Footer {
   agentId: string;
   turnButtons: Map<Element, TurnButtonEntry>;
   busy: boolean;
+  stale: boolean;
   stats: Stats | null;
   error: string | null;
 }
@@ -193,6 +203,12 @@ type Popup =
 
 const RELEVANT_MUTATION_SELECTOR =
   '[data-testid="message-input-root"], [data-testid="turn-footer"], [data-testid^="workspace-pane-"], [data-testid^="workspace-tab-agent_"]';
+const ATTRIBUTE_TARGET_SELECTOR =
+  '[data-testid^="workspace-tab-agent_"], [data-testid="message-input-root"], [data-testid="turn-footer"]';
+const VISIBILITY_CONTAINER_DESCENDANT_SELECTOR =
+  '[data-testid="message-input-root"], [data-testid="turn-footer"]';
+const PLUGIN_ELEMENT_SELECTOR =
+  "[data-harness-turn-usage-button], [data-harness-stats], [data-harness-stats-button], [data-harness-stats-popup]";
 const SCROLL_SETTLE_MS = 120;
 
 function isElementNode(node: DomNode | null | undefined): node is Element {
@@ -220,9 +236,26 @@ function hasNonPluginElementMutation(nodes: ArrayLike<DomNode>): boolean {
   return false;
 }
 
+function isRelevantAttributeMutation(record: MutationRecord): boolean {
+  if (!isElementNode(record.target)) return false;
+  const target = record.target;
+  if (target === document.body) return false;
+  if (matchesSelector(target, PLUGIN_ELEMENT_SELECTOR)) return false;
+  if (matchesSelector(target, ATTRIBUTE_TARGET_SELECTOR)) return true;
+  const attr = record.attributeName;
+  if (attr === "hidden" || attr === "aria-hidden" || attr === "style") {
+    return target.querySelector(VISIBILITY_CONTAINER_DESCENDANT_SELECTOR) !== null;
+  }
+  return false;
+}
+
 function hasRelevantMutation(records: MutationRecord[]): boolean {
   for (let i = 0; i < records.length; i++) {
     const record = records[i];
+    if (record.type === "attributes") {
+      if (isRelevantAttributeMutation(record)) return true;
+      continue;
+    }
     for (let j = 0; j < record.addedNodes.length; j++) {
       if (isRelevantMutationNode(record.addedNodes[j])) return true;
     }
@@ -276,6 +309,17 @@ function hasDisplayNone(
     }
   }
   return result;
+}
+
+function isHiddenInContainer(
+  element: Element,
+  container: Element,
+  cache?: WeakMap<Element, boolean>,
+): boolean {
+  return (
+    element.closest('[hidden], [aria-hidden="true"], [inert]') !== null ||
+    hasDisplayNone(element, container, cache)
+  );
 }
 
 function isElementVisible(
@@ -387,31 +431,12 @@ function colors(root: Element) {
   };
 }
 
-function baseMessageId(id: string): string {
-  const index = id.indexOf(":segment:");
-  return index >= 0 ? id.slice(0, index) : id;
-}
-
 function isWorkingFooter(footerEl: Element): boolean {
   return Boolean(
     footerEl.querySelector(
       '[data-testid="turn-working-indicator"], [data-testid="turn-working-elapsed"]',
     ),
   );
-}
-
-interface RowRef {
-  rowId: string | null;
-  messageId: string | null;
-}
-
-interface FooterCandidate {
-  el: Element;
-  rowId: string | null;
-  messageId: string | null;
-  fallbackRows: RowRef[];
-  isAuxiliary: boolean;
-  isVirtualized: boolean;
 }
 
 function isIgnoredHistoryRow(row: Element): boolean {
@@ -424,30 +449,6 @@ function isIgnoredHistoryRow(row: Element): boolean {
   );
 }
 
-function candidateRowRefs(candidate: FooterCandidate): RowRef[] {
-  if (!candidate.isAuxiliary) {
-    return candidate.rowId || candidate.messageId
-      ? [{ rowId: candidate.rowId, messageId: candidate.messageId }]
-      : [];
-  }
-  return candidate.fallbackRows;
-}
-
-function collectRowIds(row: RowRef): string[] {
-  const ids: string[] = [];
-  if (row.rowId) {
-    ids.push(row.rowId);
-    const base = baseMessageId(row.rowId);
-    if (base !== row.rowId) ids.push(base);
-  }
-  if (row.messageId) {
-    ids.push(row.messageId);
-    const base = baseMessageId(row.messageId);
-    if (base !== row.messageId) ids.push(base);
-  }
-  return ids;
-}
-
 function matchTurnsToFooters(
   container: Element,
   turns: TurnUsage[],
@@ -456,7 +457,8 @@ function matchTurnsToFooters(
 ): { matched: Map<Element, TurnUsage>; working: Element[] } {
   const matched = new Map<Element, TurnUsage>();
   const working: Element[] = [];
-  const candidates: FooterCandidate[] = [];
+  const candidateElements: Element[] = [];
+  const candidateSnapshots: CandidateRowSnapshot[] = [];
   let recentRows: Element[] = [];
   let seenVisibleIndexed = false;
   const nodes = Array.from(
@@ -464,7 +466,7 @@ function matchTurnsToFooters(
   );
   for (const el of nodes) {
     if (el.getAttribute("data-testid") === "turn-footer") {
-      if (hasDisplayNone(el, container, displayNoneCache)) continue;
+      if (isHiddenInContainer(el, container, displayNoneCache)) continue;
       if (isWorkingFooter(el)) {
         working.push(el);
         recentRows = [];
@@ -485,226 +487,79 @@ function matchTurnsToFooters(
           });
         }
       }
-      candidates.push({
-        el,
+      candidateElements.push(el);
+      candidateSnapshots.push({
         rowId: row?.getAttribute("data-history-row-id") ?? null,
         messageId: row?.getAttribute("data-message-id") ?? null,
         fallbackRows,
         isAuxiliary,
         isVirtualized,
+        previousTurnNumber: previousMatched?.get(el)?.turnNumber,
       });
       recentRows = [];
     } else if (el.hasAttribute("data-history-row-id")) {
       if (isIgnoredHistoryRow(el)) continue;
-      if (hasDisplayNone(el, container, displayNoneCache)) continue;
+      if (isHiddenInContainer(el, container, displayNoneCache)) continue;
       if (!seenVisibleIndexed && el.hasAttribute("data-index")) {
         seenVisibleIndexed = true;
       }
       recentRows.push(el);
     }
   }
-  if (candidates.length === 0 || turns.length === 0) return { matched, working };
-
-  const assigned = new Map<number, number>();
-  const usedTurns = new Set<number>();
-
-  // Pass 1: exact ID matching (rowId / messageId, with and without :segment: suffix)
-  const turnIdSets = turns.map((turn) => {
-    const ids = new Set<string>();
-    for (const id of turn.messageIds) {
-      ids.add(id);
-      ids.add(baseMessageId(id));
-    }
-    return ids;
-  });
-  for (let i = 0; i < candidates.length; i++) {
-    const rows = candidateRowRefs(candidates[i]);
-    for (const row of rows) {
-      const candidateIds = collectRowIds(row);
-      if (candidateIds.length === 0) continue;
-      let hit = false;
-      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
-        if (usedTurns.has(tIdx)) continue;
-        const idSet = turnIdSets[tIdx];
-        if (candidateIds.some((id) => idSet.has(id))) {
-          assigned.set(i, tIdx);
-          usedTurns.add(tIdx);
-          hit = true;
-          break;
-        }
-      }
-      if (hit) break;
-    }
-  }
-
-  // Pass 2: timestamp matching for assistant_<ts>_ / tool_<ts>_ row IDs (monotonic)
-  for (let i = 0; i < candidates.length; i++) {
-    if (assigned.has(i)) continue;
-    const rows = candidateRowRefs(candidates[i]);
-    if (rows.length === 0) continue;
-
-    let tBefore = -1;
-    for (let j = 0; j < i; j++) {
-      const matchedBefore = assigned.get(j);
-      if (matchedBefore !== undefined && matchedBefore > tBefore) tBefore = matchedBefore;
-    }
-    let tAfter = turns.length;
-    for (let k = i + 1; k < candidates.length; k++) {
-      const matchedAfter = assigned.get(k);
-      if (matchedAfter !== undefined && matchedAfter < tAfter) tAfter = matchedAfter;
-    }
-    if (tBefore + 1 >= tAfter) continue;
-
-    for (const row of rows) {
-      const rowId = row.rowId;
-      if (!rowId) continue;
-      const m = /^(?:assistant|tool)_(\d+)_/.exec(rowId);
-      if (!m) continue;
-      const ts = Number(m[1]);
-      if (!Number.isFinite(ts)) continue;
-
-      let bestInWindow = -1;
-      let bestInWindowDist = Infinity;
-      let bestNear = -1;
-      let bestNearDist = Infinity;
-      for (let tIdx = tBefore + 1; tIdx < tAfter; tIdx++) {
-        if (usedTurns.has(tIdx)) continue;
-        const turn = turns[tIdx];
-        if (
-          turn.startedAtMs !== null &&
-          turn.completedAtMs !== null &&
-          ts >= turn.startedAtMs - 5_000 &&
-          ts <= turn.completedAtMs + 5_000
-        ) {
-          const dist = Math.abs(ts - turn.completedAtMs);
-          if (dist < bestInWindowDist) {
-            bestInWindowDist = dist;
-            bestInWindow = tIdx;
-          }
-        }
-        if (turn.completedAtMs !== null) {
-          const dist = Math.abs(ts - turn.completedAtMs);
-          if (dist <= 30_000 && dist < bestNearDist) {
-            bestNearDist = dist;
-            bestNear = tIdx;
-          }
-        }
-      }
-      const chosen = bestInWindow >= 0 ? bestInWindow : bestNear;
-      if (chosen >= 0) {
-        assigned.set(i, chosen);
-        usedTurns.add(chosen);
-        break;
-      }
-    }
-  }
+  if (candidateSnapshots.length === 0 || turns.length === 0) return { matched, working };
 
   const hasVirtualization =
     seenVisibleIndexed ||
     Array.from(container.querySelectorAll("[data-index]")).some(
-      (el) => !hasDisplayNone(el, container, displayNoneCache),
+      (el) => !isHiddenInContainer(el, container, displayNoneCache),
     );
 
-  // Pass 3 / 4: unified trailing alignment (idle) and working-turn protection
-  if (working.length === 0) {
-    let turnCursor = turns.length - 1;
-    for (let i = candidates.length - 1; i >= 0; i--) {
-      if (candidates[i].isVirtualized) break;
-      const existing = assigned.get(i);
-      if (existing !== undefined) {
-        turnCursor = Math.min(turnCursor, existing - 1);
-        continue;
-      }
-      let minAllowed = -1;
-      for (let j = 0; j < i; j++) {
-        const matchedBefore = assigned.get(j);
-        if (matchedBefore !== undefined && matchedBefore > minAllowed) minAllowed = matchedBefore;
-      }
-      while (turnCursor > minAllowed && usedTurns.has(turnCursor)) turnCursor--;
-      if (turnCursor <= minAllowed) break;
-      assigned.set(i, turnCursor);
-      usedTurns.add(turnCursor);
-      turnCursor--;
-    }
-  } else {
-    if (previousMatched && previousMatched.size > 0) {
-      const turnIndexByNumber = new Map<number, number>();
-      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
-        turnIndexByNumber.set(turns[tIdx].turnNumber, tIdx);
-      }
-      for (let i = 0; i < candidates.length; i++) {
-        if (assigned.has(i)) continue;
-        const prevTurn = previousMatched.get(candidates[i].el);
-        if (!prevTurn) continue;
-        const tIdx = turnIndexByNumber.get(prevTurn.turnNumber);
-        if (tIdx === undefined || usedTurns.has(tIdx)) continue;
-        let tBefore = -1;
-        for (let j = 0; j < i; j++) {
-          const matchedBefore = assigned.get(j);
-          if (matchedBefore !== undefined && matchedBefore > tBefore) tBefore = matchedBefore;
-        }
-        let tAfter = turns.length;
-        for (let k = i + 1; k < candidates.length; k++) {
-          const matchedAfter = assigned.get(k);
-          if (matchedAfter !== undefined && matchedAfter < tAfter) tAfter = matchedAfter;
-        }
-        if (tIdx <= tBefore || tIdx >= tAfter) continue;
-        assigned.set(i, tIdx);
-        usedTurns.add(tIdx);
-      }
-    }
-
-    if (!hasVirtualization) {
-      const unmatchedCandidates: number[] = [];
-      for (let i = 0; i < candidates.length; i++) {
-        if (!assigned.has(i)) unmatchedCandidates.push(i);
-      }
-      const unmatchedTurns: number[] = [];
-      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
-        if (!usedTurns.has(tIdx)) unmatchedTurns.push(tIdx);
-      }
-      if (
-        unmatchedCandidates.length > 0 &&
-        unmatchedCandidates.every((idx) => !candidates[idx].isVirtualized) &&
-        (unmatchedCandidates.length === unmatchedTurns.length ||
-          unmatchedCandidates.length === unmatchedTurns.length - 1)
-      ) {
-        const provisional = new Map(assigned);
-        for (let k = 0; k < unmatchedCandidates.length; k++) {
-          provisional.set(unmatchedCandidates[k], unmatchedTurns[k]);
-        }
-        let monotonic = true;
-        let prevTurnIdx = -1;
-        for (let i = 0; i < candidates.length; i++) {
-          const tIdx = provisional.get(i);
-          if (tIdx === undefined) continue;
-          if (tIdx <= prevTurnIdx) {
-            monotonic = false;
-            break;
-          }
-          prevTurnIdx = tIdx;
-        }
-        if (monotonic) {
-          for (let k = 0; k < unmatchedCandidates.length; k++) {
-            assigned.set(unmatchedCandidates[k], unmatchedTurns[k]);
-            usedTurns.add(unmatchedTurns[k]);
-          }
-        }
-      }
-    }
-  }
+  const assigned = matchTurns(candidateSnapshots, turns, {
+    hasWorking: working.length > 0,
+    hasVirtualization,
+  });
 
   for (const [candidateIndex, turnIndex] of assigned) {
-    matched.set(candidates[candidateIndex].el, turns[turnIndex]);
+    matched.set(candidateElements[candidateIndex], turns[turnIndex]);
   }
   return { matched, working };
+}
+
+function isPluginTurnButtonOrDescendant(el: Element): boolean {
+  return (
+    matchesSelector(el, "[data-harness-turn-usage-button]") ||
+    el.closest("[data-harness-turn-usage-button]") !== null
+  );
+}
+
+function findFallbackHost(footerEl: Element): Element {
+  let child = footerEl.firstElementChild;
+  while (child) {
+    if (!isPluginTurnButtonOrDescendant(child)) {
+      let nested = child.firstElementChild;
+      while (nested) {
+        if (!isPluginTurnButtonOrDescendant(nested)) {
+          return nested;
+        }
+        nested = nested.nextElementSibling;
+      }
+      return child;
+    }
+    child = child.nextElementSibling;
+  }
+  return footerEl;
 }
 
 function mountTurnButton(footerEl: Element, button: Element) {
   const timingLabel = footerEl.querySelector('[data-testid="turn-footer-timing-label"]');
   const labelButton = timingLabel?.parentElement ?? null;
   const container = labelButton?.parentElement ?? null;
-  if (labelButton && container && footerEl.contains(container)) {
+  if (
+    labelButton &&
+    container &&
+    footerEl.contains(container) &&
+    !isPluginTurnButtonOrDescendant(container)
+  ) {
     if (button.parentElement !== container || button.nextElementSibling !== labelButton) {
       container.insertBefore(button, labelButton);
     }
@@ -717,12 +572,14 @@ function mountTurnButton(footerEl: Element, button: Element) {
       'button:not([data-harness-turn-usage-button]), [role="button"]:not([data-harness-turn-usage-button])',
     );
   const actionHost = anchor?.parentElement ?? null;
-  if (actionHost && footerEl.contains(actionHost)) {
+  if (actionHost && footerEl.contains(actionHost) && !isPluginTurnButtonOrDescendant(actionHost)) {
     if (button.parentElement !== actionHost) actionHost.append(button);
     return;
   }
-  const fallback =
-    footerEl.firstElementChild?.firstElementChild ?? footerEl.firstElementChild ?? footerEl;
+  let fallback = findFallbackHost(footerEl);
+  if (fallback === button || button.contains(fallback)) {
+    fallback = footerEl;
+  }
   if (button.parentElement !== fallback) fallback.append(button);
 }
 
@@ -788,6 +645,16 @@ export function installFooter(options: Options): () => void {
     }
   }
 
+  function isFooterActive(footer: Footer): boolean {
+    return (
+      !disposed &&
+      !footer.stale &&
+      footers.get(footer.root) === footer &&
+      footer.root.isConnected &&
+      (!footer.row || footer.row.isConnected)
+    );
+  }
+
   // Reserve the footer in CSS before any session/list/RPC result arrives. The
   // reading is absolutely positioned in that space, so fetching never moves input.
   let reservation: Element | null = null;
@@ -850,26 +717,6 @@ export function installFooter(options: Options): () => void {
       reading.button.setAttribute("data-state", open ? "open" : "closed");
     }
   }
-  function formatTurnConsumed(copy: FooterCopy, turn: TurnUsage) {
-    const total = `${formatTokens(turn.totalTokens)} tok`;
-    return copy.turnConsumed ? copy.turnConsumed(total) : `Usage ${total}`;
-  }
-  function formatCostHint(copy: FooterCopy, complete: boolean) {
-    return complete
-      ? (copy.costOfficialHint ?? "Official API pricing")
-      : (copy.costPartialHint ?? "Official API pricing (partial)");
-  }
-  function formatSessionUsage(copy: FooterCopy, stats: Stats) {
-    const cache = cachePercent(stats);
-    const label =
-      `${formatTokens(totalTokens(stats))} tok` +
-      (cache === null ? "" : ` · ${copy.cache(cache)}`) +
-      (stats.cost ? ` · ${formatUsd(stats.cost.totalUsd, "compact")}` : "");
-    const detail =
-      `${totalTokens(stats).toLocaleString()} tok` +
-      (stats.cost ? ` · ${formatUsd(stats.cost.totalUsd, "detail")}` : "");
-    return { label, title: `${label}\n${detail}` };
-  }
   function paintTurnButton(
     footer: Footer,
     entry: TurnButtonEntry,
@@ -879,25 +726,18 @@ export function installFooter(options: Options): () => void {
   ) {
     const theme = precomputedTheme ?? palette(footer.root);
     const copy = precomputedCopy ?? options.copy();
-    const baseTriggerText = formatTurnConsumed(copy, entry.turn);
-    const triggerText = entry.turn.cost
-      ? `${baseTriggerText} · ${formatUsd(entry.turn.cost.totalUsd, "compact")}`
-      : baseTriggerText;
+    const model = buildTurnBreakdownModel(entry.turn, copy);
     const open = popup?.anchor === entry.button;
     const highlighted = open || entry.hovered;
     const turnAttr = String(entry.turn.turnNumber);
     if (entry.button.getAttribute("data-harness-turn-usage-button") !== turnAttr) {
       entry.button.setAttribute("data-harness-turn-usage-button", turnAttr);
     }
-    if (entry.label.textContent !== triggerText) entry.label.textContent = triggerText;
-    if (entry.button.getAttribute("aria-label") !== triggerText) {
-      entry.button.setAttribute("aria-label", triggerText);
+    if (entry.label.textContent !== model.triggerText) entry.label.textContent = model.triggerText;
+    if (entry.button.getAttribute("aria-label") !== model.triggerText) {
+      entry.button.setAttribute("aria-label", model.triggerText);
     }
-    const nextTitle = open
-      ? ""
-      : entry.turn.cost
-        ? `${triggerText}\n${formatExactTokens(entry.turn.totalTokens)} tok · ${formatUsd(entry.turn.cost.totalUsd, "detail")}`
-        : `${triggerText}\n${formatExactTokens(entry.turn.totalTokens)} tok`;
+    const nextTitle = open ? "" : model.buttonTitle;
     if (entry.button.title !== nextTitle) entry.button.title = nextTitle;
     const nextBg = highlighted ? theme.selected : "transparent";
     if (entry.lastBg !== nextBg) {
@@ -941,7 +781,7 @@ export function installFooter(options: Options): () => void {
               copy.counts(stats.turns, stats.steps) +
               (tps === null ? "" : ` · ${Math.round(tps)} tok/s`);
           } else if (current.kind === "usage" && current.footer.usage) {
-            current.footer.usage.button.title = formatSessionUsage(copy, stats).title;
+            current.footer.usage.button.title = buildSessionUsageModel(stats, copy).desktopTitle;
           }
         }
       }
@@ -956,22 +796,41 @@ export function installFooter(options: Options): () => void {
     }
     const { panel, anchor, kind } = popup;
     const rect = anchor.getBoundingClientRect();
+    const viewportWidth = document.documentElement.clientWidth;
+    const viewportHeight = document.documentElement.clientHeight;
+    if (
+      rect.bottom < 0 ||
+      rect.top > viewportHeight ||
+      rect.right < 0 ||
+      rect.left > viewportWidth
+    ) {
+      close();
+      return;
+    }
+    const scrollContainer = anchor.closest('[data-testid="agent-chat-scroll"]');
+    if (scrollContainer && visible(scrollContainer)) {
+      const containerRect = scrollContainer.getBoundingClientRect();
+      if (
+        containerRect.height > 0 &&
+        (rect.bottom < containerRect.top ||
+          rect.top > containerRect.bottom ||
+          rect.right < containerRect.left ||
+          rect.left > containerRect.right)
+      ) {
+        close();
+        return;
+      }
+    }
     const maxWidth = kind === "turn-usage" ? 400 : 380;
-    const width = Math.min(maxWidth, Math.max(0, document.documentElement.clientWidth - 24));
+    const width = Math.min(maxWidth, Math.max(0, viewportWidth - 24));
     panel.style.width = `${width}px`;
     const bounds = panel.getBoundingClientRect();
-    const left = Math.max(
-      12,
-      Math.min(rect.left, document.documentElement.clientWidth - width - 12),
-    );
+    const left = Math.max(12, Math.min(rect.left, viewportWidth - width - 12));
     const preferredTop = rect.top - bounds.height - 8;
     const top =
       preferredTop >= 12
         ? preferredTop
-        : Math.max(
-            12,
-            Math.min(rect.bottom + 8, document.documentElement.clientHeight - bounds.height - 12),
-          );
+        : Math.max(12, Math.min(rect.bottom + 8, viewportHeight - bounds.height - 12));
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
   }
@@ -990,7 +849,7 @@ export function installFooter(options: Options): () => void {
 
       const buildCostHeading = (
         titleText: string,
-        cost: CostBreakdown,
+        cost: CostSummaryModel,
         exactTotalText: string,
       ) => {
         const heading = element("div", undefined, {
@@ -1014,7 +873,7 @@ export function installFooter(options: Options): () => void {
         topRow.append(
           glyph("usage", 16),
           title,
-          element("span", formatUsd(cost.totalUsd, "detail"), {
+          element("span", cost.detailUsd, {
             fontWeight: "600",
             whiteSpace: "nowrap",
             fontVariantNumeric: "tabular-nums",
@@ -1030,7 +889,7 @@ export function installFooter(options: Options): () => void {
           color: theme.muted,
         });
         subRow.append(
-          element("span", formatCostHint(copy, cost.complete)),
+          element("span", cost.hint),
           element("span", exactTotalText, {
             whiteSpace: "nowrap",
             fontVariantNumeric: "tabular-nums",
@@ -1043,9 +902,9 @@ export function installFooter(options: Options): () => void {
 
       const buildCostRow = (
         label: string,
-        usd: number,
+        usdFormatted: string,
         tokensEl: Element,
-        rate?: number,
+        rateFormatted?: string,
       ) => {
         const row = element("div", undefined, {
           display: "flex",
@@ -1060,9 +919,9 @@ export function installFooter(options: Options): () => void {
           flexShrink: "0",
         });
         left.append(element("span", label));
-        if (rate !== undefined) {
+        if (rateFormatted !== undefined) {
           left.append(
-            element("span", formatRatePerMillion(rate), {
+            element("span", rateFormatted, {
               fontSize: "11px",
               opacity: "0.78",
               fontVariantNumeric: "tabular-nums",
@@ -1079,7 +938,7 @@ export function installFooter(options: Options): () => void {
           minWidth: "0",
         });
         right.append(
-          element("span", formatUsd(usd, "detail"), {
+          element("span", usdFormatted, {
             color: theme.foreground,
             fontWeight: "500",
             whiteSpace: "nowrap",
@@ -1092,15 +951,10 @@ export function installFooter(options: Options): () => void {
 
       if (current.kind === "turn-usage") {
         paintTurnButton(footer, current.entry);
-        const turn = current.entry.turn;
-        const turnCost = turn.cost;
+        const model = buildTurnBreakdownModel(current.entry.turn, copy);
         let heading: Element;
-        if (turnCost) {
-          heading = buildCostHeading(
-            copy.turnTitle ?? "Turn usage",
-            turnCost,
-            `${formatExactTokens(turn.totalTokens)} tok`,
-          );
+        if (model.cost) {
+          heading = buildCostHeading(model.title, model.cost, model.exactTotalText);
         } else {
           heading = element("div", undefined, {
             display: "flex",
@@ -1110,7 +964,7 @@ export function installFooter(options: Options): () => void {
             marginBottom: "15px",
             borderBottom: `1px solid ${theme.border}`,
           });
-          const title = element("span", copy.turnTitle ?? "Turn usage", {
+          const title = element("span", model.title, {
             flex: "1",
             fontWeight: "600",
           });
@@ -1118,7 +972,7 @@ export function installFooter(options: Options): () => void {
           heading.append(
             glyph("usage", 16),
             title,
-            element("span", `${formatExactTokens(turn.totalTokens)} tok`, {
+            element("span", model.exactTotalText, {
               fontWeight: "600",
               whiteSpace: "nowrap",
               fontVariantNumeric: "tabular-nums",
@@ -1133,10 +987,7 @@ export function installFooter(options: Options): () => void {
           color: theme.muted,
           fontSize: "13px",
         });
-        const appendRow = (
-          label: string,
-          valueEl: Element,
-        ) => {
+        const appendRow = (label: string, valueEl: Element) => {
           const row = element("div", undefined, {
             display: "flex",
             justifyContent: "space-between",
@@ -1146,113 +997,60 @@ export function installFooter(options: Options): () => void {
           row.append(element("span", label, { flexShrink: "0" }), valueEl);
           body.append(row);
         };
-        if (turn.routes.length > 0) {
+        for (const meta of model.metaRows) {
+          const isRoute = meta.label === (copy.turnModel ?? "Provider / model");
           appendRow(
-            copy.turnModel ?? "Provider / model",
-            element(
-              "span",
-              turn.routes.map((route) => `${route.provider}/${route.model}`).join(", "),
-              {
-                textAlign: "right",
-                overflowWrap: "anywhere",
-                minWidth: "0",
-                color: theme.foreground,
-              },
-            ),
-          );
-        }
-        const hit = turnCachePercent(turn);
-        if (hit !== null) {
-          appendRow(
-            copy.turnCacheHit ?? copy.cacheLabel,
-            element("span", `${hit}%`, {
+            meta.label,
+            element("span", meta.value, {
               textAlign: "right",
-              whiteSpace: "nowrap",
-              fontVariantNumeric: "tabular-nums",
+              ...(isRoute
+                ? { overflowWrap: "anywhere", minWidth: "0" }
+                : { whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }),
               color: theme.foreground,
             }),
           );
         }
-        if (turnCost) {
-          const tokenSub = (text: string) =>
-            element("span", text, {
-              fontSize: "12px",
-              color: theme.muted,
-              whiteSpace: "nowrap",
+        for (const row of model.rows) {
+          if (model.cost && row.usdFormatted !== undefined) {
+            const tokensEl = row.suffix
+              ? (() => {
+                  const wrap = element("span", undefined, {
+                    fontSize: "12px",
+                    color: theme.muted,
+                    textAlign: "right",
+                    fontVariantNumeric: "tabular-nums",
+                  });
+                  wrap.append(
+                    element("span", row.tokens, { whiteSpace: "nowrap" }),
+                    element("span", row.suffix, {
+                      color: theme.muted,
+                      opacity: "0.78",
+                      whiteSpace: "nowrap",
+                    }),
+                  );
+                  return wrap;
+                })()
+              : element("span", row.tokens, {
+                  fontSize: "12px",
+                  color: theme.muted,
+                  whiteSpace: "nowrap",
+                });
+            body.append(buildCostRow(row.label, row.usdFormatted, tokensEl, row.rateFormatted));
+          } else if (row.suffix) {
+            const valueEl = element("span", undefined, {
+              textAlign: "right",
+              fontVariantNumeric: "tabular-nums",
+              color: theme.foreground,
             });
-          body.append(
-            buildCostRow(
-              copy.turnInput ?? copy.uncached,
-              turnCost.uncachedInputUsd,
-              tokenSub(`${formatExactTokens(turn.uncachedInputTokens)} tok`),
-              turnCost.ratesPerMillion?.uncachedInput,
-            ),
-          );
-          if (turn.cachedTokens !== undefined) {
-            body.append(
-              buildCostRow(
-                copy.turnCacheRead ?? copy.cacheRead,
-                turnCost.cachedInputUsd,
-                tokenSub(`${formatExactTokens(turn.cachedTokens)} tok`),
-                turnCost.ratesPerMillion?.cachedInput,
-              ),
+            valueEl.append(
+              element("span", row.tokens, { whiteSpace: "nowrap" }),
+              element("span", row.suffix, { color: theme.muted, whiteSpace: "nowrap" }),
             );
-          }
-          if (turn.cacheWriteTokens !== undefined && turn.cacheWriteTokens > 0) {
-            body.append(
-              buildCostRow(
-                copy.turnCacheWrite ?? copy.cacheWrite,
-                turnCost.cacheWriteUsd,
-                tokenSub(`${formatExactTokens(turn.cacheWriteTokens)} tok`),
-                turnCost.ratesPerMillion?.cacheWrite,
-              ),
-            );
-          }
-          const outputTokensEl = element("span", undefined, {
-            fontSize: "12px",
-            color: theme.muted,
-            textAlign: "right",
-            fontVariantNumeric: "tabular-nums",
-          });
-          outputTokensEl.append(
-            element("span", `${formatExactTokens(turn.outputTokens)} tok`, {
-              whiteSpace: "nowrap",
-            }),
-          );
-          if (turn.reasoningTokens !== undefined && turn.reasoningTokens > 0) {
-            const reasoningText = (
-              copy.turnReasoning ?? ((tokens: string) => ` (${tokens} reasoning)`)
-            )(`${formatExactTokens(turn.reasoningTokens)} tok`);
-            outputTokensEl.append(
-              element("span", reasoningText, {
-                color: theme.muted,
-                opacity: "0.78",
-                whiteSpace: "nowrap",
-              }),
-            );
-          }
-          body.append(
-            buildCostRow(
-              copy.turnOutput ?? copy.output,
-              turnCost.outputUsd,
-              outputTokensEl,
-              turnCost.ratesPerMillion?.output,
-            ),
-          );
-        } else {
-          appendRow(
-            copy.turnInput ?? copy.uncached,
-            element("span", `${formatExactTokens(turn.uncachedInputTokens)} tok`, {
-              textAlign: "right",
-              whiteSpace: "nowrap",
-              fontVariantNumeric: "tabular-nums",
-              color: theme.foreground,
-            }),
-          );
-          if (turn.cachedTokens !== undefined) {
+            appendRow(row.label, valueEl);
+          } else {
             appendRow(
-              copy.turnCacheRead ?? copy.cacheRead,
-              element("span", `${formatExactTokens(turn.cachedTokens)} tok`, {
+              row.label,
+              element("span", row.tokens, {
                 textAlign: "right",
                 whiteSpace: "nowrap",
                 fontVariantNumeric: "tabular-nums",
@@ -1260,39 +1058,6 @@ export function installFooter(options: Options): () => void {
               }),
             );
           }
-          if (turn.cacheWriteTokens !== undefined && turn.cacheWriteTokens > 0) {
-            appendRow(
-              copy.turnCacheWrite ?? copy.cacheWrite,
-              element("span", `${formatExactTokens(turn.cacheWriteTokens)} tok`, {
-                textAlign: "right",
-                whiteSpace: "nowrap",
-                fontVariantNumeric: "tabular-nums",
-                color: theme.foreground,
-              }),
-            );
-          }
-          const outputValue = element("span", undefined, {
-            textAlign: "right",
-            fontVariantNumeric: "tabular-nums",
-            color: theme.foreground,
-          });
-          outputValue.append(
-            element("span", `${formatExactTokens(turn.outputTokens)} tok`, {
-              whiteSpace: "nowrap",
-            }),
-          );
-          if (turn.reasoningTokens !== undefined && turn.reasoningTokens > 0) {
-            const reasoningText = (
-              copy.turnReasoning ?? ((tokens: string) => ` (${tokens} reasoning)`)
-            )(`${formatExactTokens(turn.reasoningTokens)} tok`);
-            outputValue.append(
-              element("span", reasoningText, {
-                color: theme.muted,
-                whiteSpace: "nowrap",
-              }),
-            );
-          }
-          appendRow(copy.turnOutput ?? copy.output, outputValue);
         }
         panel.replaceChildren(heading, body);
         position();
@@ -1302,14 +1067,12 @@ export function installFooter(options: Options): () => void {
       const { kind } = current,
         stats = footer.stats;
       paintButtons(footer);
-      const usageCost = kind === "usage" && stats && !footer.error ? stats.cost : undefined;
+      const usageModel =
+        kind === "usage" && stats && !footer.error ? buildSessionUsageModel(stats, copy) : null;
+      const usageCost = usageModel?.cost;
       let heading: Element;
-      if (usageCost && stats) {
-        heading = buildCostHeading(
-          copy.tokenTitle,
-          usageCost,
-          `${formatExactTokens(totalTokens(stats))} tok`,
-        );
+      if (usageCost && usageModel) {
+        heading = buildCostHeading(copy.tokenTitle, usageCost, usageModel.exactTotalText);
       } else {
         heading = element("div", undefined, {
           display: "flex",
@@ -1328,7 +1091,7 @@ export function installFooter(options: Options): () => void {
           stats && !footer.error
             ? kind === "activity"
               ? copy.counts(stats.turns, stats.steps)
-              : `${totalTokens(stats).toLocaleString()} tok`
+              : (usageModel?.exactTotalText ?? "")
             : "";
         heading.append(
           glyph(kind),
@@ -1344,13 +1107,9 @@ export function installFooter(options: Options): () => void {
         color: theme.muted,
         fontSize: "13px",
       });
-      if (!stats || footer.error) body.append(element("span", footer.error ?? copy.loading));
-      else if (usageCost) {
-        const cache = cachePercent(stats);
-        const uncachedTokens = Math.max(
-          0,
-          stats.inputTokens - stats.cachedTokens - stats.cacheWriteTokens,
-        );
+      if (!stats || footer.error) {
+        body.append(element("span", footer.error ?? copy.loading));
+      } else if (usageCost && usageModel) {
         const cacheRow = element("div", undefined, {
           display: "flex",
           justifyContent: "space-between",
@@ -1359,7 +1118,7 @@ export function installFooter(options: Options): () => void {
         });
         cacheRow.append(
           element("span", copy.cacheLabel),
-          element("span", cache === null ? "—" : `${cache}%`, {
+          element("span", usageModel.cacheHitText, {
             textAlign: "right",
             whiteSpace: "nowrap",
             fontVariantNumeric: "tabular-nums",
@@ -1367,69 +1126,31 @@ export function installFooter(options: Options): () => void {
           }),
         );
         body.append(cacheRow);
-        const tokenSub = (text: string) =>
-          element("span", text, {
-            fontSize: "12px",
-            color: theme.muted,
-            whiteSpace: "nowrap",
-          });
-        body.append(
-          buildCostRow(
-            copy.uncached,
-            usageCost.uncachedInputUsd,
-            tokenSub(`${formatExactTokens(uncachedTokens)} tok`),
-            usageCost.ratesPerMillion?.uncachedInput,
-          ),
-          buildCostRow(
-            copy.cacheRead,
-            usageCost.cachedInputUsd,
-            tokenSub(`${formatExactTokens(stats.cachedTokens)} tok`),
-            usageCost.ratesPerMillion?.cachedInput,
-          ),
-        );
-        if (stats.cacheWriteTokens > 0) {
+        for (const row of usageModel.rows) {
           body.append(
             buildCostRow(
-              copy.cacheWrite,
-              usageCost.cacheWriteUsd,
-              tokenSub(`${formatExactTokens(stats.cacheWriteTokens)} tok`),
-              usageCost.ratesPerMillion?.cacheWrite,
+              row.label,
+              row.usdFormatted ?? "",
+              element("span", row.tokens, {
+                fontSize: "12px",
+                color: theme.muted,
+                whiteSpace: "nowrap",
+              }),
+              row.rateFormatted,
             ),
           );
         }
-        body.append(
-          buildCostRow(
-            copy.output,
-            usageCost.outputUsd,
-            tokenSub(`${formatExactTokens(stats.outputTokens)} tok`),
-            usageCost.ratesPerMillion?.output,
-          ),
-        );
       } else {
-        const tps = speed(stats),
-          cache = cachePercent(stats),
-          ttft = averageTtft(stats);
         const rows =
           kind === "activity"
-            ? [
-                [copy.modelTime, (copy.duration ?? formatDuration)(stats.modelMs)],
-                [copy.toolTime, (copy.duration ?? formatDuration)(stats.toolMs)],
-                [copy.ttft, ttft === null ? "—" : (copy.duration ?? formatDuration)(ttft)],
-                [copy.speed, tps === null ? "—" : `${Math.round(tps)} tok/s`],
-              ]
-            : [
-                [copy.cacheLabel, cache === null ? "—" : `${cache}%`],
-                [
-                  copy.uncached,
-                  `${Math.max(0, stats.inputTokens - stats.cachedTokens - stats.cacheWriteTokens).toLocaleString()} tok`,
-                ],
-                [copy.cacheRead, `${stats.cachedTokens.toLocaleString()} tok`],
-                ...(stats.cacheWriteTokens > 0
-                  ? [[copy.cacheWrite, `${stats.cacheWriteTokens.toLocaleString()} tok`]]
-                  : []),
-                [copy.output, `${stats.outputTokens.toLocaleString()} tok`],
-              ];
-        for (const [label, reading] of rows) {
+            ? buildSessionActivityRows(stats, copy)
+            : usageModel
+              ? [
+                  { label: copy.cacheLabel, value: usageModel.cacheHitText },
+                  ...usageModel.rows.map((r) => ({ label: r.label, value: r.tokens })),
+                ]
+              : [];
+        for (const { label, value: reading } of rows) {
           const row = element("div", undefined, {
             display: "flex",
             justifyContent: "space-between",
@@ -1563,11 +1284,11 @@ export function installFooter(options: Options): () => void {
     button.addEventListener("click", () => toggleTurnUsage(footer, entry));
     button.addEventListener("mouseenter", () => {
       entry.hovered = true;
-      paintTurnButton(footer, entry);
+      withMutationGuard(() => paintTurnButton(footer, entry));
     });
     button.addEventListener("mouseleave", () => {
       entry.hovered = false;
-      paintTurnButton(footer, entry);
+      withMutationGuard(() => paintTurnButton(footer, entry));
     });
     return entry;
   }
@@ -1653,6 +1374,7 @@ export function installFooter(options: Options): () => void {
       usage: null,
       turnButtons: new Map(),
       busy: false,
+      stale: false,
       stats: null,
       error: null,
     };
@@ -1717,11 +1439,11 @@ export function installFooter(options: Options): () => void {
           button.setAttribute("data-state", "closed");
           button.addEventListener("mouseenter", () => {
             readingObj.hovered = true;
-            paintButtons(footer);
+            withMutationGuard(() => paintButtons(footer));
           });
           button.addEventListener("mouseleave", () => {
             readingObj.hovered = false;
-            paintButtons(footer);
+            withMutationGuard(() => paintButtons(footer));
           });
           return readingObj;
         };
@@ -1736,10 +1458,19 @@ export function installFooter(options: Options): () => void {
     }
     const cached = options.peek?.(agentId);
     if (cached) paint(footer, cached, displayNoneCache);
-    else if (footer.row) footer.row.style.visibility = "hidden";
+    else if (footer.row) {
+      withMutationGuard(() => {
+        if (footer.row) footer.row.style.visibility = "hidden";
+      });
+    }
     return footer;
   }
-  function paint(footer: Footer, stats: Stats, displayNoneCache?: WeakMap<Element, boolean>) {
+  function paint(
+    footer: Footer,
+    stats: Stats,
+    displayNoneCache?: WeakMap<Element, boolean>,
+    deferTurnUsage = false,
+  ) {
     const copy = options.copy();
     footer.stats = stats;
     footer.error = stats.source === "session" ? null : copy[stats.source];
@@ -1757,21 +1488,26 @@ export function installFooter(options: Options): () => void {
           const activity =
             copy.counts(stats.turns, stats.steps) +
             (tps === null ? "" : ` · ${Math.round(tps)} tok/s`);
-          const sessionUsage = formatSessionUsage(copy, stats);
+          const usageModel = buildSessionUsageModel(stats, copy);
           if (footer.activity.label.textContent !== activity)
             footer.activity.label.textContent = activity;
-          if (footer.usage.label.textContent !== sessionUsage.label)
-            footer.usage.label.textContent = sessionUsage.label;
+          if (footer.usage.label.textContent !== usageModel.desktopLabel)
+            footer.usage.label.textContent = usageModel.desktopLabel;
           if (popup?.anchor !== footer.activity.button) footer.activity.button.title = activity;
           if (popup?.anchor !== footer.usage.button)
-            footer.usage.button.title = sessionUsage.title;
+            footer.usage.button.title = usageModel.desktopTitle;
           footer.usage.button.style.display = "inline-flex";
         }
       });
     }
-    syncTurnUsage(footer, displayNoneCache);
+    if (deferTurnUsage) {
+      if (showTurnUsage) pendingMutationTick = true;
+    } else {
+      syncTurnUsage(footer, displayNoneCache);
+    }
   }
   function removeFooterState(root: Element, footer: Footer) {
+    footer.stale = true;
     if (popup?.footer === footer) close();
     withMutationGuard(() => {
       footer.row?.remove();
@@ -1781,29 +1517,35 @@ export function installFooter(options: Options): () => void {
     footers.delete(root);
   }
   async function update(footer: Footer) {
-    if (footer.busy) return;
+    if (footer.busy || !isFooterActive(footer)) return;
     footer.busy = true;
     const copy = options.copy();
     if (footer.row) {
-      footer.row.style.color = palette(footer.root).muted;
-      footer.row.setAttribute("aria-label", copy.details);
+      withMutationGuard(() => {
+        if (!footer.row) return;
+        footer.row.style.color = palette(footer.root).muted;
+        footer.row.setAttribute("aria-label", copy.details);
+      });
     }
     try {
       const stats = await options.read(footer.agentId);
-      if (disposed || !footer.root.isConnected || (footer.row && !footer.row.isConnected)) return;
-      paint(footer, stats);
+      if (!isFooterActive(footer)) return;
+      paint(footer, stats, undefined, scrollActive);
     } catch {
-      if (!disposed && footer.root.isConnected && (!footer.row || footer.row.isConnected)) {
+      if (isFooterActive(footer)) {
         footer.error = copy.error;
         if (footer.row && footer.activity && footer.usage) {
-          footer.row.style.visibility = "visible";
-          footer.activity.label.textContent = copy.error;
-          footer.usage.button.style.display = "none";
+          withMutationGuard(() => {
+            if (!footer.row || !footer.activity || !footer.usage) return;
+            footer.row.style.visibility = "visible";
+            footer.activity.label.textContent = copy.error;
+            footer.usage.button.style.display = "none";
+          });
         }
       }
     } finally {
       footer.busy = false;
-      if (popup?.footer === footer) renderPopup();
+      if (isFooterActive(footer) && popup?.footer === footer) renderPopup();
     }
   }
   function cancelScheduledTick() {
@@ -1909,10 +1651,19 @@ export function installFooter(options: Options): () => void {
     if (popup) position();
     if (showTurnUsage && footers.size > 0) scheduleMutationTick();
   };
+  const onVisibilityChange = () => {
+    if (disposed || document.hidden) return;
+    if (scrollActive) {
+      pendingRefreshTick = true;
+      return;
+    }
+    tick(true);
+  };
   document.addEventListener("pointerdown", outside, true);
   document.addEventListener("click", outside, true);
   document.addEventListener("keydown", keydown);
   document.addEventListener("scroll", onScroll, true);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("resize", onResize);
   observer = new MutationObserver((records) => {
     if (disposed || mutating) return;
@@ -1920,7 +1671,12 @@ export function installFooter(options: Options): () => void {
     if (!hasRelevantMutation(records)) return;
     scheduleMutationTick();
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["aria-selected", "hidden", "aria-hidden", "style"],
+  });
   const timer = setInterval(() => {
     if (disposed || document.hidden) return;
     if (scrollActive) {
@@ -1930,6 +1686,9 @@ export function installFooter(options: Options): () => void {
     tick(true);
   }, 2000);
   tick();
+  const removeAgents = options.subscribeAgents?.(() => {
+    scheduleMutationTick();
+  });
   const removeTheme = options.subscribeTheme?.(() => {
     withMutationGuard(() => {
       const copy = options.copy();
@@ -1958,6 +1717,7 @@ export function installFooter(options: Options): () => void {
     pendingRefreshTick = false;
     clearInterval(timer);
     observer?.disconnect();
+    removeAgents?.();
     removeTheme?.();
     close();
     pluginRowHideStyle.remove();
@@ -1967,8 +1727,10 @@ export function installFooter(options: Options): () => void {
     document.removeEventListener("click", outside, true);
     document.removeEventListener("keydown", keydown);
     document.removeEventListener("scroll", onScroll, true);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("resize", onResize);
     for (const footer of footers.values()) {
+      footer.stale = true;
       footer.row?.remove();
       for (const entry of footer.turnButtons.values()) entry.button.remove();
       footer.turnButtons.clear();

@@ -15,6 +15,10 @@ test("Pricing strips provider routes, Claude version dots, context windows and s
     ["anthropic/claude-opus-5.5[1M]", "claude-opus-5-5"],
     ["claude-sonnet-4.6", "claude-sonnet-4-6"],
     ["claude-sonnet-4-5-20250929", "claude-sonnet-4-5"],
+    ["us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5"],
+    ["anthropic.claude-sonnet-4-5-20250929-v2:1", "claude-sonnet-4-5"],
+    ["vertex/claude-sonnet-4-5@20250929", "claude-sonnet-4-5"],
+    ["gemini-2.5-pro-preview-05-06", "gemini-2.5-pro"],
     ["google/models/gemini-4-neon", "gemini-4-neon"],
     ["gemini-4-argon-trial", "gemini-4-argon"],
     ["gemini-3-pro-preview-20251118-exp-latest", "gemini-3-pro"],
@@ -42,7 +46,8 @@ test("Standard rates preserve the exact catalog and provider-specific cache disc
     ["gpt-5.4-pro", rates(30, 30, 180)],
     ["gpt-5.4", rates(2.5, 0.25, 15)],
     ["gpt-5.4-mini", rates(0.75, 0.075, 4.5)],
-    ["gpt-5.4-nano", rates(0.05, 0.005, 0.4)],
+    ["gpt-5.4-nano", rates(0.2, 0.02, 1.25)],
+    ["gpt-5-nano", rates(0.05, 0.005, 0.4)],
     ["gpt-5.3-codex", rates(1.75, 0.175, 14)],
     ["gpt-5.2-pro", rates(21, 2.1, 168)],
     ["gpt-5.1-codex-max", rates(1.25, 0.125, 10)],
@@ -109,6 +114,19 @@ test("Long context boundaries use the combined prompt tokens of one request", ()
     })?.picoUsd,
     { uncachedInput: 45_000_000_000n, cachedInput: 500_000_000n, cacheWrite: 1_000_000n, output: 5_000_000n },
   );
+  assert.deepEqual(priceStep({
+    model: "claude-haiku-5-5",
+    uncachedInputTokens: 99_998,
+    cacheWriteTokens: 1,
+    cacheWrite5mTokens: 1,
+    cacheWrite1hTokens: 2,
+    outputTokens: 1,
+  })?.picoUsd, {
+    uncachedInput: 49_999_000_000n,
+    cachedInput: 0n,
+    cacheWrite: 2_625_000n,
+    output: 2_500_000n,
+  });
 });
 
 test("Gemini promotional rates switch at the stated UTC instant", () => {
@@ -187,7 +205,9 @@ test("Session aggregation sums decimal amounts, keeps common rates and ignores e
     ...cost, totalUsd: 0.3, uncachedInputUsd: 0.3,
   });
   assert.equal(aggregateSessionCost([first, turn])?.complete, false);
+  assert.equal(aggregateSessionCost([first, turn])?.ratesPerMillion, undefined);
   assert.equal(aggregateSessionCost([first, { ...second, cost: { ...secondCost, complete: false } }])?.complete, false);
+  assert.equal(aggregateSessionCost([first, { ...second, cost: { ...secondCost, complete: false } }])?.ratesPerMillion, undefined);
   assert.equal(aggregateSessionCost([first, { ...second, cost: { ...secondCost, ratesPerMillion: undefined } }])?.ratesPerMillion, undefined);
   assert.equal(aggregateSessionCost([
     { ...first, cost: { ...cost, totalUsd: 4096.000000000006, uncachedInputUsd: 4096.000000000006 } },

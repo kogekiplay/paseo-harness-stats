@@ -13,12 +13,12 @@ export default function contribute(server: PluginServerContext) {
     const result = await paseo.agents.ref(agentId).refresh();
     if (!result) return null;
     const agent = result.agent;
+    const candidates = [agent.persistence?.nativeHandle, agent.persistence?.sessionId, agent.runtimeInfo?.sessionId];
+    const handle = candidates.find((candidate) => typeof candidate === "string" && candidate.trim() !== "" &&
+      (agent.provider === "antigravity" || /^[a-zA-Z0-9_-]+$/.test(candidate)));
     return reader.read(
       agent.provider,
-      agent.persistence?.nativeHandle ??
-        agent.persistence?.sessionId ??
-        agent.runtimeInfo?.sessionId ??
-        null,
+      handle ?? null,
       agent.cwd,
       agent.model ?? agent.runtimeInfo?.model ?? null,
     );

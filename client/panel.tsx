@@ -1,18 +1,19 @@
+import { useCallback, useMemo } from "react";
 import { useRpc, useTranslation, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { FlatList } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { Text, View, ScrollView } from "react-native";
-import { formatRatePerMillion, formatUsd } from "../shared/pricing";
+import { Text, View } from "react-native";
 import {
-  averageTtft,
-  cachePercent,
   formatDuration,
   formatExactTokens,
   readStats,
-  speed,
-  totalTokens,
-  turnCachePercent,
+  type TurnUsage,
 } from "../shared/stats";
+import { peekCachedStats, readCachedStats } from "./cache";
+import { useHostSync } from "./host-sync";
 import { messages } from "./messages";
+import { TurnUsageCard } from "./turn-usage-row";
+import { buildSessionActivityRows, buildSessionUsageModel } from "./view-models";
 
 interface PanelSummaryRow {
   label: string;
@@ -20,20 +21,17 @@ interface PanelSummaryRow {
   sublabel?: string;
 }
 
-interface TurnBreakdownRow {
-  label: string;
-  value: string;
-  suffix?: string;
-  usd?: number;
-  rate?: number;
-}
+const turnKeyExtractor = (turn: TurnUsage) => `${turn.turnNumber}-${turn.turnId ?? ""}`;
 
-export function StatsPanel({ agentId, theme, layout }: PluginAgentPanelProps) {
+export function StatsPanel({ agentId, params, theme, layout }: PluginAgentPanelProps) {
+  useHostSync(theme);
   const rpc = useRpc(readStats);
   const { t, locale } = useTranslation(messages);
+  const targetAgentId = params?.agentId ?? agentId;
   const query = useQuery({
-    queryKey: ["harness-stats", agentId],
-    queryFn: () => rpc({ agentId }),
+    queryKey: ["harness-stats", targetAgentId],
+    queryFn: () => readCachedStats(targetAgentId, rpc),
+    initialData: () => peekCachedStats(targetAgentId),
     refetchInterval: 2000,
   });
   const text = { color: theme.colors.foreground, fontSize: 14 };
@@ -46,37 +44,72 @@ export function StatsPanel({ agentId, theme, layout }: PluginAgentPanelProps) {
       : stats.source !== "session"
         ? t(stats.source)
         : null;
-  const summaryRows: PanelSummaryRow[] = stats
-    ? [
-        { label: t("total"), value: `${totalTokens(stats).toLocaleString()} tok` },
-        ...(stats.cost
-          ? [
-              {
-                label: t("costLabel"),
-                value: formatUsd(stats.cost.totalUsd, "detail"),
-                sublabel: t(stats.cost.complete ? "costOfficialHint" : "costPartialHint"),
-              },
-            ]
-          : []),
-        { label: t("input"), value: stats.inputTokens.toLocaleString() },
-        { label: t("cacheRead"), value: stats.cachedTokens.toLocaleString() },
-        { label: t("cacheWrite"), value: stats.cacheWriteTokens.toLocaleString() },
-        { label: t("output"), value: stats.outputTokens.toLocaleString() },
-        { label: t("cache", { percent: cachePercent(stats) ?? "—" }), value: "" },
-        {
-          label: t("speed"),
-          value: speed(stats) === null ? "—" : `${Math.round(speed(stats)!)} tok/s`,
-        },
-        { label: t("modelTime"), value: formatDuration(stats.modelMs, locale) },
-        { label: t("toolTime"), value: formatDuration(stats.toolMs, locale) },
-        {
-          label: t("ttft"),
-          value: averageTtft(stats) === null ? "—" : formatDuration(averageTtft(stats)!, locale),
-        },
-      ]
-    : [];
-  return (
-    <ScrollView contentContainerStyle={{ padding: layout.compact ? 16 : 24, gap: 20 }}>
+
+  const usageModel = useMemo(
+    () =>
+      stats
+        ? buildSessionUsageModel(stats, {
+            cache: (percent) => t("cache", { percent }),
+            cacheLabel: t("cacheLabel"),
+            uncached: t("uncached"),
+            cacheRead: t("cacheRead"),
+            cacheWrite: t("cacheWrite"),
+            output: t("output"),
+            costOfficialHint: t("costOfficialHint"),
+            costPartialHint: t("costPartialHint"),
+          })
+        : null,
+    [stats, t],
+  );
+
+  const activityRows = useMemo(
+    () =>
+      stats
+        ? buildSessionActivityRows(stats, {
+            modelTime: t("modelTime"),
+            toolTime: t("toolTime"),
+            ttft: t("ttft"),
+            speed: t("speed"),
+            duration: (ms) => formatDuration(ms, locale),
+          })
+        : [],
+    [stats, t, locale],
+  );
+
+  const summaryRows: PanelSummaryRow[] =
+    stats && usageModel
+      ? [
+          { label: t("total"), value: usageModel.exactTotalText },
+          ...(usageModel.cost
+            ? [
+                {
+                  label: t("costLabel"),
+                  value: usageModel.cost.detailUsd,
+                  sublabel: usageModel.cost.hint,
+                },
+              ]
+            : []),
+          { label: t("input"), value: formatExactTokens(stats.inputTokens) },
+          { label: t("cacheRead"), value: formatExactTokens(stats.cachedTokens) },
+          { label: t("cacheWrite"), value: formatExactTokens(stats.cacheWriteTokens) },
+          { label: t("output"), value: formatExactTokens(stats.outputTokens) },
+          { label: t("cache", { percent: usageModel.cacheHit ?? "—" }), value: "" },
+          ...activityRows.map(({ label, value }) => ({ label, value })),
+        ]
+      : [];
+
+  const orderedTurns = useMemo(
+    () => (stats && !status ? [...stats.turnUsages].reverse() : []),
+    [stats, status],
+  );
+
+  const renderTurn = useCallback(
+    ({ item }: { item: TurnUsage }) => <TurnUsageCard turn={item} theme={theme} variant="panel" />,
+    [theme],
+  );
+
+  const header = (
+    <View style={{ gap: 20, marginBottom: orderedTurns.length > 0 ? 12 : 0 }}>
       <Text style={{ ...text, fontSize: 20, fontWeight: "600" }}>{t("title")}</Text>
       {status ? (
         <Text accessibilityRole="alert" style={muted}>
@@ -121,228 +154,24 @@ export function StatsPanel({ agentId, theme, layout }: PluginAgentPanelProps) {
                 </Text>
               </View>
             ))}
-            {stats.turnUsages.length > 0 && (
-              <View style={{ gap: 12, marginTop: 4 }}>
-                <Text style={{ ...text, fontSize: 16, fontWeight: "600" }}>
-                  {t("turnUsageSection")}
-                </Text>
-                {stats.turnUsages.map((turn) => {
-                  const hit = turnCachePercent(turn);
-                  const modelLabel =
-                    turn.routes.length > 0
-                      ? turn.routes.map((route) => `${route.provider}/${route.model}`).join(", ")
-                      : null;
-                  const turnCost = turn.cost;
-                  const metaRows: Array<[string, string]> = [
-                    ...(modelLabel ? [[t("turnUsageModel"), modelLabel] as [string, string]] : []),
-                    ...(hit !== null
-                      ? [[t("turnUsageCacheHit"), `${hit}%`] as [string, string]]
-                      : []),
-                  ];
-                  const breakdownRows: TurnBreakdownRow[] = [
-                    {
-                      label: t("turnUsageInput"),
-                      value: `${formatExactTokens(turn.uncachedInputTokens)} tok`,
-                      usd: turnCost?.uncachedInputUsd,
-                      rate: turnCost?.ratesPerMillion?.uncachedInput,
-                    },
-                    ...(turn.cachedTokens !== undefined
-                      ? [
-                          {
-                            label: t("turnUsageCacheRead"),
-                            value: `${formatExactTokens(turn.cachedTokens)} tok`,
-                            usd: turnCost?.cachedInputUsd,
-                            rate: turnCost?.ratesPerMillion?.cachedInput,
-                          },
-                        ]
-                      : []),
-                    ...(turn.cacheWriteTokens !== undefined && turn.cacheWriteTokens > 0
-                      ? [
-                          {
-                            label: t("turnUsageCacheWrite"),
-                            value: `${formatExactTokens(turn.cacheWriteTokens)} tok`,
-                            usd: turnCost?.cacheWriteUsd,
-                            rate: turnCost?.ratesPerMillion?.cacheWrite,
-                          },
-                        ]
-                      : []),
-                    {
-                      label: t("turnUsageOutput"),
-                      value: `${formatExactTokens(turn.outputTokens)} tok`,
-                      suffix:
-                        turn.reasoningTokens !== undefined && turn.reasoningTokens > 0
-                          ? t("turnUsageReasoning", {
-                              tokens: `${formatExactTokens(turn.reasoningTokens)} tok`,
-                            })
-                          : undefined,
-                      usd: turnCost?.outputUsd,
-                      rate: turnCost?.ratesPerMillion?.output,
-                    },
-                  ];
-                  return (
-                    <View
-                      key={`${turn.turnNumber}-${turn.turnId ?? ""}`}
-                      style={{
-                        backgroundColor: theme.colors.surface1,
-                        borderColor: theme.colors.border,
-                        borderWidth: 1,
-                        borderRadius: 12,
-                        padding: 14,
-                        gap: 10,
-                      }}
-                    >
-                      <View
-                        style={{
-                          gap: 4,
-                          paddingBottom: 10,
-                          borderBottomWidth: 1,
-                          borderBottomColor: theme.colors.border,
-                        }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            justifyContent: "space-between",
-                            alignItems: "baseline",
-                            gap: 12,
-                          }}
-                        >
-                          <Text style={{ ...text, fontWeight: "600" }}>
-                            {t("turnUsageItem", { turn: turn.turnNumber })}
-                          </Text>
-                          <Text
-                            style={{ ...text, fontWeight: "600", fontVariant: ["tabular-nums"] }}
-                          >
-                            {turnCost
-                              ? `${formatExactTokens(turn.totalTokens)} tok · ${formatUsd(turnCost.totalUsd, "detail")}`
-                              : `${formatExactTokens(turn.totalTokens)} tok`}
-                          </Text>
-                        </View>
-                        {turnCost && !turnCost.complete && (
-                          <Text style={{ ...muted, fontSize: 11, lineHeight: 16 }}>
-                            {t("costPartialHint")}
-                          </Text>
-                        )}
-                      </View>
-                      {metaRows.map(([label, value]) => (
-                        <View
-                          key={label}
-                          style={{
-                            flexDirection: "row",
-                            justifyContent: "space-between",
-                            alignItems: "baseline",
-                            gap: 16,
-                          }}
-                        >
-                          <Text style={muted}>{label}</Text>
-                          <Text
-                            style={{
-                              ...text,
-                              flexShrink: 1,
-                              textAlign: "right",
-                              fontVariant: ["tabular-nums"],
-                            }}
-                          >
-                            {value}
-                          </Text>
-                        </View>
-                      ))}
-                      {breakdownRows.map(({ label, value, suffix, usd, rate }) =>
-                        turnCost && usd !== undefined ? (
-                          <View
-                            key={label}
-                            style={{
-                              flexDirection: "row",
-                              justifyContent: "space-between",
-                              alignItems: "flex-start",
-                              gap: 16,
-                            }}
-                          >
-                            <View style={{ flexShrink: 1, gap: 2 }}>
-                              <Text style={muted}>{label}</Text>
-                              {rate !== undefined && (
-                                <Text
-                                  style={{
-                                    ...muted,
-                                    fontSize: 11,
-                                    lineHeight: 16,
-                                    opacity: 0.78,
-                                    fontVariant: ["tabular-nums"],
-                                  }}
-                                >
-                                  {formatRatePerMillion(rate)}
-                                </Text>
-                              )}
-                            </View>
-                            <View style={{ alignItems: "flex-end", gap: 2, flexShrink: 1 }}>
-                              <Text
-                                style={{
-                                  ...text,
-                                  fontWeight: "500",
-                                  textAlign: "right",
-                                  fontVariant: ["tabular-nums"],
-                                }}
-                              >
-                                {formatUsd(usd, "detail")}
-                              </Text>
-                              <Text
-                                style={{
-                                  ...muted,
-                                  fontSize: 12,
-                                  lineHeight: 18,
-                                  textAlign: "right",
-                                  fontVariant: ["tabular-nums"],
-                                }}
-                              >
-                                {value}
-                                {suffix ? (
-                                  <Text
-                                    style={{
-                                      ...muted,
-                                      fontSize: 12,
-                                      lineHeight: 18,
-                                      opacity: 0.78,
-                                    }}
-                                  >
-                                    {suffix}
-                                  </Text>
-                                ) : null}
-                              </Text>
-                            </View>
-                          </View>
-                        ) : (
-                          <View
-                            key={label}
-                            style={{
-                              flexDirection: "row",
-                              justifyContent: "space-between",
-                              alignItems: "baseline",
-                              gap: 16,
-                            }}
-                          >
-                            <Text style={muted}>{label}</Text>
-                            <Text
-                              style={{
-                                ...text,
-                                flexShrink: 1,
-                                textAlign: "right",
-                                fontVariant: ["tabular-nums"],
-                              }}
-                            >
-                              {value}
-                              {suffix ? <Text style={muted}>{suffix}</Text> : null}
-                            </Text>
-                          </View>
-                        ),
-                      )}
-                    </View>
-                  );
-                })}
-              </View>
+            {orderedTurns.length > 0 && (
+              <Text style={{ ...text, fontSize: 16, fontWeight: "600", marginTop: 4 }}>
+                {t("turnUsageSection")}
+              </Text>
             )}
           </>
         )
       )}
-    </ScrollView>
+    </View>
+  );
+
+  return (
+    <FlatList
+      data={orderedTurns}
+      keyExtractor={turnKeyExtractor}
+      renderItem={renderTurn}
+      ListHeaderComponent={header}
+      contentContainerStyle={{ padding: layout.compact ? 16 : 24, gap: 12 }}
+    />
   );
 }

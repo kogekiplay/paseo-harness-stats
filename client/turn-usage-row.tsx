@@ -1,91 +1,41 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import {
-  useSettings,
-  useTranslation,
-  type PluginTimelineItemProps,
-} from "@getpaseo/plugin/client";
+import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import { formatRatePerMillion, formatUsd } from "../shared/pricing";
-import { preferences } from "../shared/preferences";
-import {
-  formatExactTokens,
-  formatTokens,
-  turnCachePercent,
-  type TurnUsage,
-} from "../shared/stats";
+import type { TurnUsage } from "../shared/stats";
 import type { TurnUsageRowData } from "../shared/turn-usage-row";
+import { useHostSync } from "./host-sync";
 import { messages } from "./messages";
 import { getPreferences } from "./preferences";
+import { buildTurnBreakdownModel, type TurnBreakdownCopy } from "./view-models";
 
-interface TurnBreakdownRow {
-  label: string;
-  tokens: string;
-  suffix?: string;
-  usd?: number;
-  rate?: number;
+function useTurnBreakdownCopy(): TurnBreakdownCopy {
+  const { t } = useTranslation(messages);
+  return {
+    turnTitle: t("turnUsageTitle"),
+    turnConsumed: (total) => t("turnUsageConsumed", { total }),
+    turnModel: t("turnUsageModel"),
+    turnCacheHit: t("turnUsageCacheHit"),
+    turnInput: t("turnUsageInput"),
+    turnCacheRead: t("turnUsageCacheRead"),
+    turnCacheWrite: t("turnUsageCacheWrite"),
+    turnOutput: t("turnUsageOutput"),
+    turnReasoning: (tokens) => t("turnUsageReasoning", { tokens }),
+    costOfficialHint: t("costOfficialHint"),
+    costPartialHint: t("costPartialHint"),
+  };
 }
 
 export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: PluginTheme }) {
-  const { t } = useTranslation(messages);
+  const copy = useTurnBreakdownCopy();
+  const model = buildTurnBreakdownModel(turn, copy);
   const { colors } = theme;
-  const turnCost = turn.cost;
-  const hit = turnCachePercent(turn);
-  const modelLabel =
-    turn.routes.length > 0
-      ? turn.routes.map((route) => `${route.provider}/${route.model}`).join(", ")
-      : null;
-
-  const metaRows: Array<[string, string]> = [
-    ...(modelLabel ? [[t("turnUsageModel"), modelLabel] as [string, string]] : []),
-    ...(hit !== null ? [[t("turnUsageCacheHit"), `${hit}%`] as [string, string]] : []),
-  ];
-
-  const breakdownRows: TurnBreakdownRow[] = [
-    {
-      label: t("turnUsageInput"),
-      tokens: `${formatExactTokens(turn.uncachedInputTokens)} tok`,
-      usd: turnCost?.uncachedInputUsd,
-      rate: turnCost?.ratesPerMillion?.uncachedInput,
-    },
-    ...(turn.cachedTokens !== undefined
-      ? [
-          {
-            label: t("turnUsageCacheRead"),
-            tokens: `${formatExactTokens(turn.cachedTokens)} tok`,
-            usd: turnCost?.cachedInputUsd,
-            rate: turnCost?.ratesPerMillion?.cachedInput,
-          },
-        ]
-      : []),
-    ...(turn.cacheWriteTokens !== undefined && turn.cacheWriteTokens > 0
-      ? [
-          {
-            label: t("turnUsageCacheWrite"),
-            tokens: `${formatExactTokens(turn.cacheWriteTokens)} tok`,
-            usd: turnCost?.cacheWriteUsd,
-            rate: turnCost?.ratesPerMillion?.cacheWrite,
-          },
-        ]
-      : []),
-    {
-      label: t("turnUsageOutput"),
-      tokens: `${formatExactTokens(turn.outputTokens)} tok`,
-      suffix:
-        turn.reasoningTokens !== undefined && turn.reasoningTokens > 0
-          ? t("turnUsageReasoning", {
-              tokens: `${formatExactTokens(turn.reasoningTokens)} tok`,
-            })
-          : undefined,
-      usd: turnCost?.outputUsd,
-      rate: turnCost?.ratesPerMillion?.output,
-    },
-  ];
+  const hasCost = Boolean(model.cost);
 
   return (
     <>
-      {metaRows.map(([label, value]) => (
+      {model.metaRows.map(({ label, value }) => (
         <View
           key={label}
           style={{
@@ -111,8 +61,8 @@ export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: Pl
           </Text>
         </View>
       ))}
-      {breakdownRows.map(({ label, tokens, suffix, usd, rate }) =>
-        turnCost && usd !== undefined ? (
+      {model.rows.map(({ label, tokens, suffix, usdFormatted, rateFormatted }) =>
+        hasCost && usdFormatted !== undefined ? (
           <View
             key={label}
             style={{
@@ -124,7 +74,7 @@ export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: Pl
           >
             <View style={{ flexShrink: 1, gap: 2 }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{label}</Text>
-              {rate !== undefined && (
+              {rateFormatted !== undefined && (
                 <Text
                   style={{
                     color: colors.foregroundMuted,
@@ -133,7 +83,7 @@ export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: Pl
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {formatRatePerMillion(rate)}
+                  {rateFormatted}
                 </Text>
               )}
             </View>
@@ -147,7 +97,7 @@ export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: Pl
                   fontVariant: ["tabular-nums"],
                 }}
               >
-                {formatUsd(usd, "detail")}
+                {usdFormatted}
               </Text>
               <Text
                 style={{
@@ -198,10 +148,80 @@ export function TurnUsageBreakdown({ turn, theme }: { turn: TurnUsage; theme: Pl
   );
 }
 
+export const TurnUsageCard = memo(function TurnUsageCard({
+  turn,
+  theme,
+  variant = "panel",
+}: {
+  turn: TurnUsage;
+  theme: PluginTheme;
+  variant?: "panel" | "popover";
+}) {
+  const { t } = useTranslation(messages);
+  const copy = useTurnBreakdownCopy();
+  const model = buildTurnBreakdownModel(turn, copy);
+  const { colors } = theme;
+  const isPopover = variant === "popover";
+
+  return (
+    <View
+      style={{
+        backgroundColor: isPopover ? colors.surface0 : colors.surface1,
+        borderColor: colors.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: isPopover ? 12 : 14,
+        gap: 10,
+      }}
+    >
+      <View
+        style={{
+          gap: 4,
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            justifyContent: "space-between",
+            alignItems: "baseline",
+            gap: 12,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
+            {t("turnUsageItem", { turn: turn.turnNumber })}
+          </Text>
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: isPopover ? 13 : 14,
+              fontWeight: "600",
+              flexShrink: 1,
+              textAlign: "right",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {model.cardSummaryText}
+          </Text>
+        </View>
+        {model.cost?.partialHint && (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+            {model.cost.partialHint}
+          </Text>
+        )}
+      </View>
+      <TurnUsageBreakdown turn={turn} theme={theme} />
+    </View>
+  );
+});
+
 export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<TurnUsageRowData>) {
   const [open, setOpen] = useState(false);
-  const settings = useSettings(preferences);
+  const settings = useHostSync(theme);
   const { t } = useTranslation(messages);
+  const copy = useTurnBreakdownCopy();
 
   if (layout.platform === "web") return null;
 
@@ -215,20 +235,14 @@ export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<Tu
   if (turn.totalTokens <= 0) return null;
 
   const { colors } = theme;
-  const turnCost = turn.cost;
-  const baseTriggerText = t("turnUsageConsumed", {
-    total: `${formatTokens(turn.totalTokens)} tok`,
-  });
-  const triggerText = turnCost
-    ? `${baseTriggerText} · ${formatUsd(turnCost.totalUsd, "compact")}`
-    : baseTriggerText;
-  const exactTotalText = `${formatExactTokens(turn.totalTokens)} tok`;
+  const model = buildTurnBreakdownModel(turn, copy);
+  const turnCost = model.cost;
 
   return (
     <>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${t("turnUsageTitle")}: ${triggerText}`}
+        accessibilityLabel={`${model.title}: ${model.triggerText}`}
         onPress={() => setOpen(true)}
         style={({ pressed }) => ({
           alignSelf: "flex-start",
@@ -254,12 +268,12 @@ export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<Tu
             fontVariant: ["tabular-nums"],
           }}
         >
-          {triggerText}
+          {model.triggerText}
         </Text>
         <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} />
       </Pressable>
       <Modal
-        title={t("turnUsageTitle")}
+        title={model.title}
         icon={<Icon name="Database" size={16} color={colors.foreground} />}
         open={open}
         onOpenChange={setOpen}
@@ -292,7 +306,7 @@ export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<Tu
                   fontVariant: ["tabular-nums"],
                 }}
               >
-                {turnCost ? formatUsd(turnCost.totalUsd, "detail") : exactTotalText}
+                {turnCost ? turnCost.detailUsd : model.exactTotalText}
               </Text>
             </View>
             {turnCost && (
@@ -305,7 +319,7 @@ export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<Tu
                 }}
               >
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
-                  {t(turnCost.complete ? "costOfficialHint" : "costPartialHint")}
+                  {turnCost.hint}
                 </Text>
                 <Text
                   style={{
@@ -314,7 +328,7 @@ export function TurnUsageRow({ item, theme, layout }: PluginTimelineItemProps<Tu
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {exactTotalText}
+                  {model.exactTotalText}
                 </Text>
               </View>
             )}

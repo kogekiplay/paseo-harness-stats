@@ -40,7 +40,8 @@ const schedules: [string[], PricingSchedule][] = [
   [["gpt-5.4-pro", "gpt-5.5-pro"], openAiLongRates(30, 30, 180)],
   [["gpt-5.4"], openAiLongRates(2.5, 0.25, 15)],
   [["gpt-5.4-mini"], rates(0.75, 0.075, 4.5)],
-  [["gpt-5.4-nano", "gpt-5-nano"], rates(0.05, 0.005, 0.4)],
+  [["gpt-5.4-nano"], rates(0.2, 0.02, 1.25)],
+  [["gpt-5-nano"], rates(0.05, 0.005, 0.4)],
   [["gpt-5.3-codex", "gpt-5.3-instant", "gpt-5.2-codex", "gpt-5.2"], rates(1.75, 0.175, 14)],
   [["gpt-5.2-pro"], rates(21, 2.1, 168)],
   [["gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5", "gpt-5-codex"], rates(1.25, 0.125, 10)],
@@ -91,11 +92,16 @@ const pricingByModel = new Map(schedules.flatMap(([models, schedule]) =>
 
 export function normalizeModelId(raw: string): string {
   const route = raw.trim().toLowerCase();
-  let model = route.slice(route.lastIndexOf("/") + 1).replace(/\[\d+[km]?\]$/, "");
+  let model = route.slice(route.lastIndexOf("/") + 1)
+    .replace(/\[\d+[km]?\]$/, "")
+    .replace(/^(?:[a-z]{2}\.)?anthropic\./, "")
+    .replace(/-v\d+:\d+$/, "")
+    .replace(/@(?=\d)/, "-");
   if (pricingByModel.has(model)) return model;
   if (model.startsWith("claude-")) model = model.replace(/(\d)\.(?=\d)/g, "$1-");
   while (!pricingByModel.has(model)) {
-    const base = model.replace(/-(?:trial|preview|latest|exp|\d{8}|\d{4}-\d{2}-\d{2}|\d{4})$/, "");
+    const undated = model.startsWith("gemini-") ? model.replace(/-\d{2}-\d{2}$/, "") : model;
+    const base = undated.replace(/-(?:trial|preview|latest|exp|\d{8}|\d{4}-\d{2}-\d{2}|\d{4})$/, "");
     if (base === model) break;
     model = base;
   }
@@ -138,7 +144,7 @@ export function priceStep(input: StepPricingInput) {
   if (!model) return null;
   const counts = [uncachedInputTokens, cachedTokens, cacheWriteTokens, cacheWrite5mTokens, cacheWrite1hTokens, outputTokens];
   if (counts.some((count) => !Number.isSafeInteger(count) || count < 0)) return null;
-  const promptTokens = uncachedInputTokens + cachedTokens + cacheWriteTokens;
+  const promptTokens = uncachedInputTokens + cachedTokens + Math.max(cacheWriteTokens, cacheWrite5mTokens + cacheWrite1hTokens);
   const pricing = resolveModelPricing(model, { promptTokens, timestampMs });
   if (!pricing) return null;
   const { uncachedInput, cachedInput, output, cacheWrite5m = uncachedInput, cacheWrite1h = cacheWrite5m } = pricing;
@@ -186,7 +192,7 @@ export function aggregateSessionCost(turnUsages: readonly TurnUsage[]): CostBrea
   if (costs.length === 0) return undefined;
   const complete = turnUsages.every(({ steps, cost }) => steps === 0 || cost?.complete === true);
   const rates = costs[0].ratesPerMillion;
-  const uniformRates = rates && costs.every(({ ratesPerMillion, cacheWriteUsd }) =>
+  const uniformRates = complete && rates && costs.every(({ ratesPerMillion, cacheWriteUsd }) =>
     ratesPerMillion && sameBaseRates(rates, ratesPerMillion)
     && rates.cacheWrite === ratesPerMillion.cacheWrite
     && (cacheWriteUsd === 0 || ratesPerMillion.cacheWrite !== undefined),

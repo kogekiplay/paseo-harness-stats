@@ -1,42 +1,33 @@
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useRpc, useTranslation, type PluginButtonContentProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Pressable, Text, View } from "react-native";
-import { formatRatePerMillion, formatUsd } from "../shared/pricing";
-import {
-  averageTtft,
-  cachePercent,
-  formatDuration,
-  formatExactTokens,
-  formatTokens,
-  readStats,
-  speed,
-  totalTokens,
-} from "../shared/stats";
+import { formatUsd } from "../shared/pricing";
+import { formatDuration, formatTokens, readStats, type TurnUsage } from "../shared/stats";
+import { peekCachedStats, readCachedStats } from "./cache";
+import { useHostSync } from "./host-sync";
 import { messages } from "./messages";
-import { TurnUsageBreakdown } from "./turn-usage-row";
+import { TurnUsageCard } from "./turn-usage-row";
+import { buildSessionActivityRows, buildSessionUsageModel } from "./view-models";
 
-interface CostRow {
-  label: string;
-  rate?: number;
-  usd: number;
-  tokens: string;
-}
+const turnKeyExtractor = (turn: TurnUsage) => `${turn.turnNumber}-${turn.turnId ?? ""}`;
 
 function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "usage" }) {
-  const rpc = useRpc(readStats),
-    { t, locale } = useTranslation(messages);
+  useHostSync(props.theme);
+  const rpc = useRpc(readStats);
+  const { t, locale } = useTranslation(messages);
   const [tab, setTab] = useState<"session" | "turns">("session");
   const agentId = props.context === "agent" ? props.agentId : null;
   const query = useQuery({
     queryKey: ["harness-stats", agentId],
-    queryFn: () => rpc({ agentId: agentId! }),
+    queryFn: () => readCachedStats(agentId!, rpc),
     enabled: agentId !== null,
+    initialData: () => (agentId ? peekCachedStats(agentId) : undefined),
     refetchInterval: 2000,
   });
-  const stats = query.data,
-    { colors } = props.theme;
+  const stats = query.data;
+  const { colors } = props.theme;
   const status = query.isError
     ? t("error")
     : !stats
@@ -45,69 +36,54 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
         ? t(stats.source)
         : null;
   const activity = props.kind === "activity";
-  const usageCost = !activity && stats && !status ? stats.cost : undefined;
   const hasTurns = Boolean(!activity && stats && !status && stats.turnUsages.length > 0);
   const activeTab = hasTurns ? tab : "session";
   const latestTurn = hasTurns && stats ? stats.turnUsages[stats.turnUsages.length - 1] : null;
-  const orderedTurns = hasTurns && stats ? [...stats.turnUsages].reverse() : [];
-  const uncachedTokens = stats
-    ? Math.max(0, stats.inputTokens - stats.cachedTokens - stats.cacheWriteTokens)
-    : 0;
-  const rows = !stats
-    ? []
-    : activity
-      ? [
-          [t("modelTime"), formatDuration(stats.modelMs, locale)],
-          [t("toolTime"), formatDuration(stats.toolMs, locale)],
-          [
-            t("ttft"),
-            averageTtft(stats) === null ? "—" : formatDuration(averageTtft(stats)!, locale),
-          ],
-          [t("speed"), speed(stats) === null ? "—" : `${Math.round(speed(stats)!)} tok/s`],
-        ]
-      : [
-          [t("cacheLabel"), cachePercent(stats) === null ? "—" : `${cachePercent(stats)}%`],
-          [t("uncached"), `${uncachedTokens.toLocaleString()} tok`],
-          [t("cacheRead"), `${stats.cachedTokens.toLocaleString()} tok`],
-          ...(stats.cacheWriteTokens > 0
-            ? [[t("cacheWrite"), `${stats.cacheWriteTokens.toLocaleString()} tok`]]
-            : []),
-          [t("output"), `${stats.outputTokens.toLocaleString()} tok`],
-        ];
-  const costRows: CostRow[] =
-    stats && usageCost
-      ? [
-          {
-            label: t("uncached"),
-            rate: usageCost.ratesPerMillion?.uncachedInput,
-            usd: usageCost.uncachedInputUsd,
-            tokens: `${formatExactTokens(uncachedTokens)} tok`,
-          },
-          {
-            label: t("cacheRead"),
-            rate: usageCost.ratesPerMillion?.cachedInput,
-            usd: usageCost.cachedInputUsd,
-            tokens: `${formatExactTokens(stats.cachedTokens)} tok`,
-          },
-          ...(stats.cacheWriteTokens > 0
-            ? [
-                {
-                  label: t("cacheWrite"),
-                  rate: usageCost.ratesPerMillion?.cacheWrite,
-                  usd: usageCost.cacheWriteUsd,
-                  tokens: `${formatExactTokens(stats.cacheWriteTokens)} tok`,
-                },
-              ]
-            : []),
-          {
-            label: t("output"),
-            rate: usageCost.ratesPerMillion?.output,
-            usd: usageCost.outputUsd,
-            tokens: `${formatExactTokens(stats.outputTokens)} tok`,
-          },
-        ]
-      : [];
-  const cacheHit = stats ? cachePercent(stats) : null;
+  const orderedTurns = useMemo(
+    () => (hasTurns && stats ? [...stats.turnUsages].reverse() : []),
+    [hasTurns, stats],
+  );
+
+  const activityRows = useMemo(
+    () =>
+      stats && activity
+        ? buildSessionActivityRows(stats, {
+            modelTime: t("modelTime"),
+            toolTime: t("toolTime"),
+            ttft: t("ttft"),
+            speed: t("speed"),
+            duration: (ms) => formatDuration(ms, locale),
+          })
+        : [],
+    [stats, activity, t, locale],
+  );
+
+  const usageModel = useMemo(
+    () =>
+      stats && !activity
+        ? buildSessionUsageModel(stats, {
+            cache: (percent) => t("cache", { percent }),
+            cacheLabel: t("cacheLabel"),
+            uncached: t("uncached"),
+            cacheRead: t("cacheRead"),
+            cacheWrite: t("cacheWrite"),
+            output: t("output"),
+            costOfficialHint: t("costOfficialHint"),
+            costPartialHint: t("costPartialHint"),
+          })
+        : null,
+    [stats, activity, t],
+  );
+
+  const usageCost = !activity && stats && !status ? usageModel?.cost : undefined;
+
+  const renderTurn = useCallback(
+    ({ item }: { item: TurnUsage }) => (
+      <TurnUsageCard turn={item} theme={props.theme} variant="popover" />
+    ),
+    [props.theme],
+  );
+
   return (
     <View
       style={{ padding: props.layout.compact ? 16 : 20, gap: 16, backgroundColor: colors.surface1 }}
@@ -136,12 +112,12 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
               {activity
                 ? t("counts", { turns: stats.turns, steps: stats.steps })
                 : usageCost
-                  ? formatUsd(usageCost.totalUsd, "detail")
-                  : `${totalTokens(stats).toLocaleString()} tok`}
+                  ? usageCost.detailUsd
+                  : usageModel?.exactTotalText}
             </Text>
           )}
         </View>
-        {stats && usageCost && (
+        {stats && usageCost && usageModel && (
           <View
             style={{
               flexDirection: "row",
@@ -151,7 +127,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
             }}
           >
             <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
-              {t(usageCost.complete ? "costOfficialHint" : "costPartialHint")}
+              {usageCost.hint}
             </Text>
             <Text
               style={{
@@ -160,7 +136,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
                 fontVariant: ["tabular-nums"],
               }}
             >
-              {`${formatExactTokens(totalTokens(stats))} tok`}
+              {usageModel.exactTotalText}
             </Text>
           </View>
         )}
@@ -220,70 +196,26 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
           {status}
         </Text>
       ) : activeTab === "turns" ? (
-        <ScrollView
+        <FlatList
+          data={orderedTurns}
+          keyExtractor={turnKeyExtractor}
+          renderItem={renderTurn}
           style={{ maxHeight: props.layout.compact ? 360 : 420 }}
           contentContainerStyle={{ gap: 12 }}
-        >
-          {orderedTurns.map((turn) => {
-            const turnCost = turn.cost;
-            return (
-              <View
-                key={`${turn.turnNumber}-${turn.turnId ?? ""}`}
-                style={{
-                  backgroundColor: colors.surface0,
-                  borderColor: colors.border,
-                  borderWidth: 1,
-                  borderRadius: 12,
-                  padding: 12,
-                  gap: 10,
-                }}
-              >
-                <View
-                  style={{
-                    gap: 4,
-                    paddingBottom: 10,
-                    borderBottomWidth: 1,
-                    borderBottomColor: colors.border,
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "baseline",
-                      gap: 12,
-                    }}
-                  >
-                    <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
-                      {t("turnUsageItem", { turn: turn.turnNumber })}
-                    </Text>
-                    <Text
-                      style={{
-                        color: colors.foreground,
-                        fontSize: 13,
-                        fontWeight: "600",
-                        flexShrink: 1,
-                        textAlign: "right",
-                        fontVariant: ["tabular-nums"],
-                      }}
-                    >
-                      {turnCost
-                        ? `${formatExactTokens(turn.totalTokens)} tok · ${formatUsd(turnCost.totalUsd, "detail")}`
-                        : `${formatExactTokens(turn.totalTokens)} tok`}
-                    </Text>
-                  </View>
-                  {turnCost && !turnCost.complete && (
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-                      {t("costPartialHint")}
-                    </Text>
-                  )}
-                </View>
-                <TurnUsageBreakdown turn={turn} theme={props.theme} />
-              </View>
-            );
-          })}
-        </ScrollView>
-      ) : usageCost ? (
+        />
+      ) : activity ? (
+        activityRows.map(({ label, value }) => (
+          <View
+            key={label}
+            style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: 14, flexShrink: 1 }}>
+              {label}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>{value}</Text>
+          </View>
+        ))
+      ) : usageModel && usageCost ? (
         <>
           <View
             style={{
@@ -303,10 +235,10 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
                 fontVariant: ["tabular-nums"],
               }}
             >
-              {cacheHit === null ? "—" : `${cacheHit}%`}
+              {usageModel.cacheHitText}
             </Text>
           </View>
-          {costRows.map((row) => (
+          {usageModel.rows.map((row) => (
             <View
               key={row.label}
               style={{
@@ -318,7 +250,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
             >
               <View style={{ flexShrink: 1, gap: 2 }}>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>{row.label}</Text>
-                {row.rate !== undefined && (
+                {row.rateFormatted !== undefined && (
                   <Text
                     style={{
                       color: colors.foregroundMuted,
@@ -327,7 +259,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {formatRatePerMillion(row.rate)}
+                    {row.rateFormatted}
                   </Text>
                 )}
               </View>
@@ -340,7 +272,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {formatUsd(row.usd, "detail")}
+                  {row.usdFormatted}
                 </Text>
                 <Text
                   style={{
@@ -355,19 +287,29 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
             </View>
           ))}
         </>
-      ) : (
-        rows.map(([label, value]) => (
-          <View
-            key={label}
-            style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}
-          >
+      ) : usageModel ? (
+        <>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}>
             <Text style={{ color: colors.foregroundMuted, fontSize: 14, flexShrink: 1 }}>
-              {label}
+              {t("cacheLabel")}
             </Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>{value}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>
+              {usageModel.cacheHitText}
+            </Text>
           </View>
-        ))
-      )}
+          {usageModel.rows.map((row) => (
+            <View
+              key={row.label}
+              style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 14, flexShrink: 1 }}>
+                {row.label}
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>{row.tokens}</Text>
+            </View>
+          ))}
+        </>
+      ) : null}
       {activeTab === "session" && latestTurn && (
         <View
           style={{
@@ -416,6 +358,7 @@ function StatsPopover(props: PluginButtonContentProps & { kind: "activity" | "us
     </View>
   );
 }
+
 export const ActivityPopover = (props: PluginButtonContentProps) => (
   <StatsPopover {...props} kind="activity" />
 );

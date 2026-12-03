@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { mkdtemp, mkdir, rm, utimes } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { SessionReader } from "../server/sessions";
+import { isTurnClosed } from "../server/turn-closure";
 import { averageTtft, cachePercent, speed, statsSchema, totalTokens } from "../shared/stats";
 
 function varint(n: number): number[] {
@@ -56,7 +59,8 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
 
     const reader = new SessionReader({ codex: root, claude: root }, root);
     const handle = `plugin:${JSON.stringify({ version: 1, data: { conversationId: id } })}`;
-    const before = statsSchema.parse(await reader.read("antigravity", handle, "/demo"));
+    const rawBefore = await reader.read("antigravity", handle, "/demo");
+    const before = statsSchema.parse(rawBefore);
     assert.equal(before.source, "session");
     assert.equal(before.turns, 2);
     assert.equal(before.steps, 2);
@@ -89,9 +93,18 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
     ]);
     assert.equal(before.cost?.totalUsd, 0.000636);
     assert.equal(before.cost?.complete, false);
+    assert.equal(before.cost?.ratesPerMillion, undefined);
+    assert.deepEqual(rawBefore.turnUsages.map(isTurnClosed), [false, false]);
 
     const sessionHandle = `plugin:${JSON.stringify({ version: 1, data: { sessionId: id } })}`;
-    assert.deepEqual(await reader.read("antigravity", sessionHandle, "/demo"), before);
+    const realpath = t.mock.method(fs, "realpath");
+    syncBuiltinESMExports();
+    t.after(() => {
+      realpath.mock.restore();
+      syncBuiltinESMExports();
+    });
+    assert.equal(await reader.read("antigravity", sessionHandle, "/demo"), rawBefore);
+    assert.equal(realpath.mock.callCount(), 0);
     const withFallback = await reader.read("antigravity", id, "/demo", "gemini-4-argon-trial");
     assert.equal(withFallback.turnUsages[0].routes[0].model, "gemini-4-neon");
     assert.equal(withFallback.turnUsages[1].routes[0].model, "gemini-4-argon-trial");
@@ -99,9 +112,9 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
     assert.equal(withFallback.cost?.totalUsd, 0.00106);
     assert.equal(withFallback.cost?.complete, true);
     assert.equal(withFallback.cost?.ratesPerMillion, undefined);
-    withFallback.turnUsages[0].routes[0].model = "changed";
-    withFallback.turnUsages[0].cost!.ratesPerMillion!.uncachedInput = 99;
-    withFallback.turnUsages[1].messageIds.push("changed");
+    assert.throws(() => { withFallback.turnUsages[0].routes[0].model = "changed"; }, TypeError);
+    assert.throws(() => { withFallback.turnUsages[0].cost!.ratesPerMillion!.uncachedInput = 99; }, TypeError);
+    assert.throws(() => withFallback.turnUsages[1].messageIds.push("changed"), TypeError);
     const newFallback = await reader.read("antigravity", id, "/demo", "gemini-4-hydrogen");
     assert.equal(newFallback.turnUsages[0].routes[0].model, "gemini-4-neon");
     assert.equal(newFallback.turnUsages[0].cost?.ratesPerMillion?.uncachedInput, 3);
@@ -115,7 +128,10 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
     step.run(6, 15, message([1, sec(priceChangeMs / 1000 - 3)], [7, sec(priceChangeMs / 1000)]));
     gen.run(3, generation(4, "two", "gemini-4-argon-trial"));
     gen.run(4, generation(6, "three"));
-    const after = statsSchema.parse(await reader.read("antigravity", id, "/demo", "fallback-two"));
+    const rawAfter = await reader.read("antigravity", id, "/demo", "fallback-two");
+    assert.equal(realpath.mock.callCount(), 2);
+    assert.deepEqual(rawAfter.turnUsages.map(isTurnClosed), [false, true]);
+    const after = statsSchema.parse(rawAfter);
     assert.equal(after.steps, 3);
     assert.equal(totalTokens(after), 510);
     assert.deepEqual(after.turnUsages[1], {
@@ -142,7 +158,7 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
       [2, 0],
     ));
     const unassigned = statsSchema.parse(await reader.read("antigravity", id, "/demo", "fallback-two"));
-    assert.equal(unassigned.turns, 2);
+    assert.equal(unassigned.turns, 3);
     assert.deepEqual(unassigned.turnUsages.map((turn) => turn.turnNumber), [1, 2, 3]);
     assert.deepEqual(unassigned.turnUsages[0], {
       turnId: "initial", turnNumber: 1, messageIds: ["no-index", "before-prompt"],
@@ -157,4 +173,88 @@ test("Antigravity reads wrapped sessions, normalizes usage, and refreshes from t
     db.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Antigravity skips broken protobuf rows and prefers indexed generator metadata before attribution", async (t) => {
+  const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof Sqlite | undefined;
+  if (!sqlite) return t.skip("Node SQLite is unavailable");
+  const root = await mkdtemp(join(tmpdir(), "harness-stats-agy-"));
+  const id = "11111111-2222-3333-4444-555555555555";
+  const dir = join(root, "conversations");
+  await mkdir(dir);
+  const db = new sqlite.DatabaseSync(join(dir, `${id}.db`));
+  t.after(async () => {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const reader = new SessionReader({ codex: root, claude: root }, root);
+  assert.equal((await reader.read("antigravity", id, "/demo")).source, "unavailable");
+
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+  assert.equal((await reader.read("antigravity", id, "/demo")).source, "unavailable");
+  db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+  const step = db.prepare("INSERT INTO steps VALUES (?,?,?)");
+  const gen = db.prepare("INSERT INTO gen_metadata VALUES (?,?)");
+  const text = (value: string) => Buffer.from(value);
+  const seconds = (value: number) => message([1, value]);
+  const cutover = Date.UTC(2026, 11, 1);
+  t.mock.method(Date, "now", () => cutover + 1000);
+  step.run(1, 14, message([1, seconds(cutover / 1000 - 10)]));
+  step.run(2, 15, Uint8Array.of(0xff));
+  step.run(3, 132, message([4, new Uint8Array()]));
+  step.run(4, 15, message([1, seconds(cutover / 1000 - 2)]));
+  step.run(5, 14, Uint8Array.of(0x0b));
+  gen.run(0, Uint8Array.of(0x0a, 0x40));
+  gen.run(1, message([1, message(
+    [4, message([2, 1], [3, 1], [11, text("reply")])],
+    [11, seconds(1)], [12, seconds(2)], [19, text("gpt-5")],
+  )]));
+  gen.run(2, message([1, message([4, message([11, text("reply")])])], [2, 2]));
+  gen.run(3, message([1, message(
+    [4, message([2, 100], [3, 10], [11, text("reply")])],
+    [11, seconds(1)], [12, seconds(2)], [19, text("gemini-4-argon")],
+  )], [2, 2]));
+  gen.run(4, message([1, message([4, message([2, 20], [3, 1], [11, text("later")])])], [2, 6]));
+
+  const before = await reader.read("antigravity", id, "/demo");
+  assert.equal(before.steps, 2);
+  assert.equal(before.turns, 2);
+  assert.equal(before.inputTokens, 120);
+  assert.equal(before.outputTokens, 11);
+  assert.equal(before.modelMs, 3000);
+  assert.equal(before.turnUsages[0].turnId, "1");
+  assert.deepEqual(before.turnUsages[0].messageIds, ["reply"]);
+  assert.equal(before.turnUsages[0].cost?.totalUsd, 0.0003);
+  assert.equal(isTurnClosed(before.turnUsages[0]), false);
+  assert.equal(isTurnClosed(before.turnUsages[1]), true);
+  // A planner row after the tool closes the turn only once its completion timestamp is present.
+  db.prepare("UPDATE steps SET metadata = ? WHERE idx = 4")
+    .run(message([7, seconds(cutover / 1000 - 1)]));
+  const after = await reader.read("antigravity", id, "/demo");
+  assert.equal(isTurnClosed(after.turnUsages[0]), true);
+});
+
+test("Antigravity reuses a cached SQLite snapshot while the writer holds an exclusive lock", async (t) => {
+  const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof Sqlite | undefined;
+  if (!sqlite) return t.skip("Node SQLite is unavailable");
+  const root = await mkdtemp(join(tmpdir(), "harness-stats-agy-"));
+  const id = "11111111-2222-3333-4444-555555555555";
+  const dir = join(root, "conversations");
+  await mkdir(dir);
+  const path = join(dir, `${id}.db`);
+  const db = new sqlite.DatabaseSync(path);
+  t.after(async () => {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  db.exec(`CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)`);
+  const reader = new SessionReader({ codex: root, claude: root }, root);
+  const before = await reader.read("antigravity", id, "/demo");
+  db.exec("BEGIN EXCLUSIVE");
+  db.prepare("INSERT INTO gen_metadata VALUES (1, ?)").run(message([1, message([4, message([2, 10])])]));
+  await utimes(path, 10, 10);
+  assert.equal(await reader.read("antigravity", id, "/demo"), before);
+  db.exec("COMMIT");
+  assert.equal((await reader.read("antigravity", id, "/demo")).inputTokens, 10);
 });

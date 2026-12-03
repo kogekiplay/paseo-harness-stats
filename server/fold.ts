@@ -3,6 +3,7 @@ import {
   aggregateSessionCost, normalizeModelId, priceStep, sameBaseRates, toCostBreakdown,
   type PicoUsdBreakdown,
 } from "../shared/pricing";
+import { setTurnClosed } from "./turn-closure";
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): RecordValue =>
@@ -27,6 +28,12 @@ type StepTokens = Pick<TurnUsage, "uncachedInputTokens" | "outputTokens"> & Opti
   model?: string | null;
   timestampMs?: number | null;
 };
+
+function stepUsage(step: StepTokens): Usage {
+  const cached = step.cachedTokens ?? 0;
+  const write = step.cacheWriteTokens ?? 0;
+  return { input: step.uncachedInputTokens + cached + write, cached, write, output: step.outputTokens };
+}
 
 type PricedStep = NonNullable<ReturnType<typeof priceStep>>;
 type StepRates = Pick<PricedStep, "ratesPerMillion" | "hasCacheWrite" | "cacheWriteRate">;
@@ -54,12 +61,17 @@ export class TurnUsageAccumulator {
   private models = new Set<string>();
   private pricingModels = new Map<string, string>();
   private deferredSteps = new Map<StepTokens, number>();
+  private observedAt = new WeakMap<StepTokens, number>();
   private stepPrices = new WeakMap<StepTokens, PricedStep>();
   private pricedSteps = 0;
   private picoUsd: PicoUsdBreakdown = { uncachedInput: 0n, cachedInput: 0n, cacheWrite: 0n, output: 0n };
   private rateGroups = new Map<string, { count: number; rates: StepRates }>();
   private reports = { cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
   private usage: Omit<TurnUsage, "turnNumber" | "routes" | "messageIds">;
+  private closed?: boolean;
+  private revision = 0;
+  private snapshotRevision = -1;
+  private snapshots = new Map<string, TurnUsage>();
 
   constructor(turnId: string, private provider: string) {
     this.usage = {
@@ -79,43 +91,61 @@ export class TurnUsageAccumulator {
   }
 
   identify(turnId: string) {
+    if (this.usage.turnId === turnId) return;
     this.usage.turnId = turnId;
+    this.revision++;
   }
 
   start(value: number | null) {
-    if (value !== null && reportedCount(value) !== undefined) {
-      this.usage.startedAtMs = Math.min(this.usage.startedAtMs ?? value, value);
+    if (value !== null && reportedCount(value) !== undefined &&
+        (this.usage.startedAtMs === null || value < this.usage.startedAtMs)) {
+      this.usage.startedAtMs = value;
+      this.revision++;
     }
   }
 
   complete(value: number | null) {
-    if (value !== null && reportedCount(value) !== undefined) {
-      this.usage.completedAtMs = Math.max(this.usage.completedAtMs ?? value, value);
+    if (value !== null && reportedCount(value) !== undefined &&
+        (this.usage.completedAtMs === null || value > this.usage.completedAtMs)) {
+      this.usage.completedAtMs = value;
+      this.revision++;
     }
   }
 
+  setClosed(closed: boolean | undefined) {
+    if (this.closed === closed) return;
+    this.closed = closed;
+    this.revision++;
+  }
+
   addMessage(value: unknown) {
-    if (typeof value === "string") this.messageIds.add(value);
+    if (typeof value === "string" && !this.messageIds.has(value)) {
+      this.messageIds.add(value);
+      this.revision++;
+    }
   }
 
   addModel(value: unknown) {
     const model = modelName(value);
-    if (model) {
+    if (model && !this.models.has(model)) {
       this.models.add(model);
       this.pricingModels.set(normalizeModelId(model), model);
+      this.revision++;
     }
   }
 
   private adjustPrice(step: StepTokens, direction: 1 | -1) {
     const model = modelName(step.model);
-    if (!model) {
+    if (direction === 1 && model) this.pricingModels.set(normalizeModelId(model), model);
+    if (!model || step.timestampMs == null) {
       const count = (this.deferredSteps.get(step) ?? 0) + direction;
-      if (count > 0) this.deferredSteps.set(step, count);
+      if (count > 0) {
+        this.deferredSteps.set(step, count);
+        if (step.timestampMs == null && !this.observedAt.has(step)) this.observedAt.set(step, Date.now());
+      }
       else this.deferredSteps.delete(step);
       return;
     }
-    if (direction === 1) this.pricingModels.set(normalizeModelId(model), model);
-    // Keep the applied price for replacement even if an undated step crossed a price change.
     const price = direction === 1 ? priceStep(step) : this.stepPrices.get(step);
     if (!price) return;
     if (direction === 1) this.stepPrices.set(step, price);
@@ -132,8 +162,8 @@ export class TurnUsageAccumulator {
   }
 
   private adjustStep(step: StepTokens, direction: 1 | -1) {
-    const input = step.uncachedInputTokens + (step.cachedTokens ?? 0) + (step.cacheWriteTokens ?? 0);
-    if (input + step.outputTokens === 0) return;
+    if (stepUsage(step).input + step.outputTokens === 0) return;
+    this.revision++;
     const usage = this.usage;
     usage.steps += direction;
     usage.uncachedInputTokens = Math.max(0, usage.uncachedInputTokens + direction * step.uncachedInputTokens);
@@ -157,28 +187,46 @@ export class TurnUsageAccumulator {
 
   snapshot(turnNumber: number, fallbackModel?: string | null): TurnUsage {
     const fallback = modelName(fallbackModel);
+    if (this.snapshotRevision !== this.revision) {
+      this.snapshots.clear();
+      this.snapshotRevision = this.revision;
+    }
+    const cached = this.snapshots.get(fallback);
+    if (cached?.turnNumber === turnNumber) return cached;
     const models = this.models.size > 0 ? [...this.models] : [fallback].filter(Boolean);
     const inferredModel = this.pricingModels.size === 1 ? this.pricingModels.values().next().value : fallback;
     const picoUsd = { ...this.picoUsd };
     const rates = [...this.rateGroups.values()].map((group) => group.rates);
     let pricedSteps = this.pricedSteps;
-    if (inferredModel) {
-      for (const [step, count] of this.deferredSteps) {
-        const price = priceStep({ ...step, model: inferredModel });
-        if (!price) continue;
-        addPicoUsd(picoUsd, price.picoUsd, BigInt(count));
-        pricedSteps += count;
-        rates.push(price);
-      }
+    for (const [step, count] of this.deferredSteps) {
+      const price = priceStep({
+        ...step,
+        model: modelName(step.model) || inferredModel,
+        timestampMs: step.timestampMs ?? this.usage.startedAtMs ?? this.usage.completedAtMs ?? this.observedAt.get(step),
+      });
+      if (!price) continue;
+      addPicoUsd(picoUsd, price.picoUsd, BigInt(count));
+      pricedSteps += count;
+      rates.push(price);
     }
     const complete = pricedSteps === this.usage.steps;
-    return {
+    const turn: TurnUsage = {
       ...this.usage,
       turnNumber,
       messageIds: [...this.messageIds],
-      routes: models.map((model) => ({ provider: this.provider, model })),
+      routes: models.map((model) => Object.freeze({ provider: this.provider, model })),
       ...(pricedSteps > 0 && { cost: toCostBreakdown(picoUsd, complete, complete ? summarizeRates(rates) : undefined) }),
     };
+    Object.freeze(turn.messageIds);
+    Object.freeze(turn.routes);
+    Object.freeze(turn.cost?.ratesPerMillion);
+    Object.freeze(turn.cost);
+    Object.freeze(turn);
+    if (this.closed !== undefined) setTurnClosed(turn, this.closed);
+    this.snapshots.delete(fallback);
+    this.snapshots.set(fallback, turn);
+    if (this.snapshots.size > 4) this.snapshots.delete(this.snapshots.keys().next().value!);
+    return turn;
   }
 }
 
@@ -187,6 +235,11 @@ interface Usage {
   cached: number;
   write: number;
   output: number;
+}
+interface LegacyStep {
+  turn: TurnUsageAccumulator;
+  step: StepTokens;
+  responseId?: string;
 }
 function codexUsage(value: unknown): { usage: Usage; optional: OptionalTokens } {
   const u = record(value);
@@ -216,51 +269,53 @@ function codexStep(input: number, output: number, optional: OptionalTokens): Ste
 
 /** Folds complete JSONL lines; content and tool arguments are never retained. */
 export class SessionFold {
-  readonly stats: ReturnType<typeof emptyStats>;
+  private counters: ReturnType<typeof emptyStats>;
   private turn = "initial";
   private codexTurn: string | symbol = Symbol();
   private currentCodexModel: string | null = null;
-  private turns = new Set<string>();
   private usageTurns = new Map<string | symbol, TurnUsageAccumulator>();
+  private turnModels = new Map<string | symbol, string>();
   private responses = new Map<string, TurnUsageAccumulator>();
   private modern = false;
-  private legacySteps = 0;
-  private legacyUsage: Usage = { input: 0, cached: 0, write: 0, output: 0 };
-  private modernUsage: Usage = { input: 0, cached: 0, write: 0, output: 0 };
-  private legacyResets: Usage = { input: 0, cached: 0, write: 0, output: 0 };
   private lastCumulative: Usage | null = null;
   private legacyReported: OptionalTokens = {};
+  private legacyPending = { cachedTokens: [] as LegacyStep[], cacheWriteTokens: [] as LegacyStep[] };
+  private legacyMatches = new Map<TurnUsageAccumulator, LegacyStep[]>();
   private boundary = NaN;
   private requestStart: number | null = null;
   private firstOutput: number | null = null;
   private firstKind: "text" | "tool" | null = null;
   private lastUsageAt = NaN;
   private pendingTools = new Map<string, number>();
-  private claude = new Map<string, Usage>();
   private claudeMsgTurn = new Map<string, string>();
   private claudeSteps = new Map<string, StepTokens & { reportedCacheWriteTokens?: number }>();
   private claudeTimings = new Map<string, { tokens: number; ms: number }>();
   private chain = new Map<string, { parent: string | null; at: number; attachment: boolean }>();
   private claudeStarts = new Map<string, { start: number; first: number | null }>();
-  private claudeTtft = new Set<string>();
+  private claudeTtft = new Map<string, number>();
+  private claudeClosures = new Map<TurnUsageAccumulator, {
+    messages: Map<string, boolean | undefined>;
+    latest: string | undefined;
+  }>();
+  private previousSnapshot?: { turns: TurnUsage[]; cost: Stats["cost"] };
 
   constructor(readonly provider: "codex" | "claude", private fallbackModel?: string | null) {
-    const fold = this;
-    this.stats = {
-      ...emptyStats(provider),
-      get turnUsages() {
-        return fold.snapshotTurnUsages(fallbackModel);
-      },
-    };
+    this.counters = emptyStats(provider);
+  }
+
+  get stats(): ReturnType<typeof emptyStats> {
+    return { ...this.counters, turnUsages: this.snapshotTurnUsages(this.fallbackModel) };
   }
 
   snapshot(fallbackModel?: string | null): Stats {
-    const stats: Stats = { ...this.stats };
-    if (!modelName(this.fallbackModel) && modelName(fallbackModel)) {
-      stats.turnUsages = this.snapshotTurnUsages(fallbackModel);
-    }
-    const cost = aggregateSessionCost(stats.turnUsages);
-    return cost ? { ...stats, cost } : stats;
+    const effectiveFallback = modelName(fallbackModel) || modelName(this.fallbackModel) || undefined;
+    const turnUsages = this.snapshotTurnUsages(effectiveFallback);
+    const previous = this.previousSnapshot;
+    const unchanged = previous && turnUsages.length === previous.turns.length &&
+      turnUsages.every((turn, index) => turn === previous.turns[index]);
+    const cost = unchanged ? previous.cost : aggregateSessionCost(turnUsages);
+    if (!unchanged) this.previousSnapshot = { turns: [...turnUsages], cost };
+    return { ...this.counters, turnUsages, ...(cost && { cost: structuredClone(cost) }) };
   }
 
   private snapshotTurnUsages(fallbackModel?: string | null) {
@@ -275,6 +330,7 @@ export class SessionFold {
     let turn = this.usageTurns.get(key);
     if (!turn) {
       turn = new TurnUsageAccumulator(typeof key === "string" ? key : "initial", this.provider);
+      if (this.provider === "codex") turn.setClosed(false);
       this.usageTurns.set(key, turn);
     }
     return turn;
@@ -282,7 +338,6 @@ export class SessionFold {
 
   private identifyCodexTurn(id: unknown) {
     if (typeof id !== "string") return;
-    this.turn = id;
     // A task start can lack an ID until the first turn context or usage record.
     if (typeof this.codexTurn === "symbol" && !this.usageTurns.has(id)) {
       const provisional = this.usageTurns.get(this.codexTurn);
@@ -291,24 +346,35 @@ export class SessionFold {
         this.usageTurns.delete(this.codexTurn);
         this.usageTurns.set(id, provisional);
       }
+      const model = this.turnModels.get(this.codexTurn);
+      if (model) this.turnModels.set(id, model);
     }
+    if (typeof this.codexTurn === "symbol") this.turnModels.delete(this.codexTurn);
     this.codexTurn = id;
   }
 
-  private addTurn() {
-    this.turns.add(this.turn);
-    this.stats.turns = this.turns.size;
+  private recordStep(turn: TurnUsageAccumulator, step: StepTokens, previous?: StepTokens) {
+    const billed = turn.billed;
+    turn.addStep(step, previous);
+    this.counters.turns += Number(turn.billed) - Number(billed);
+    const next = stepUsage(step);
+    const prior = previous && stepUsage(previous);
+    this.counters.steps += Number(next.input + next.output > 0) - Number(!!prior && prior.input + prior.output > 0);
+    this.counters.inputTokens += next.input - (prior?.input ?? 0);
+    this.counters.cachedTokens += next.cached - (prior?.cached ?? 0);
+    this.counters.cacheWriteTokens += next.write - (prior?.write ?? 0);
+    this.counters.outputTokens += next.output - (prior?.output ?? 0);
   }
   private timed(output: number, end: number) {
     const start = this.requestStart ?? this.boundary;
     const ms = end - start;
     if (Number.isFinite(ms) && ms >= 100 && ms <= 3_600_000 && output > 0) {
-      this.stats.modelMs += ms;
-      this.stats.timedOutputTokens += output;
+      this.counters.modelMs += ms;
+      this.counters.timedOutputTokens += output;
       const first = this.firstOutput === null ? NaN : this.firstOutput - start;
       if (this.firstKind === "text" && first > 0 && first <= ms) {
-        this.stats.ttftMs += first;
-        this.stats.ttftSteps++;
+        this.counters.ttftMs += first;
+        this.counters.ttftSteps++;
       }
     }
     this.boundary = Math.max(end, Number.isFinite(this.boundary) ? this.boundary : end);
@@ -317,29 +383,110 @@ export class SessionFold {
     this.firstOutput = null;
     this.firstKind = null;
   }
-  private setUsage(u: Usage) {
-    this.stats.inputTokens = u.input;
-    this.stats.cachedTokens = u.cached;
-    this.stats.cacheWriteTokens = u.write;
-    this.stats.outputTokens = u.output;
-  }
   apply(value: unknown) {
     const row = record(value);
     if (this.provider === "codex") this.codex(row);
     else this.claudeRow(row);
   }
+
+  private legacyCount(turn: TurnUsageAccumulator, p: RecordValue, at: number, timestampMs: number | null) {
+    const info = record(p.info);
+    if (!info.total_token_usage) return;
+    const { usage, optional } = codexUsage(info.total_token_usage);
+    const previous = this.lastCumulative;
+    if (previous && (usage.input < previous.input || usage.output < previous.output)) {
+      this.legacyReported = {};
+      this.legacyPending = { cachedTokens: [], cacheWriteTokens: [] };
+      this.lastCumulative = null;
+    }
+    const input = usage.input - (this.lastCumulative?.input ?? 0);
+    const output = usage.output - (this.lastCumulative?.output ?? 0);
+    this.lastCumulative = usage;
+
+    const { cachedTokens, cacheWriteTokens, reasoningTokens } = optional;
+    const responseId = p.response_id ?? info.response_id;
+    const entry: LegacyStep = {
+      turn,
+      step: { uncachedInputTokens: input, outputTokens: output, model: this.currentCodexModel, timestampMs },
+      responseId: typeof responseId === "string" ? responseId : undefined,
+    };
+    for (const [field, reported] of [["cachedTokens", cachedTokens], ["cacheWriteTokens", cacheWriteTokens]] as const) {
+      const pending = this.legacyPending[field];
+      if (reported === undefined) {
+        if (input > 0) pending.push(entry);
+        continue;
+      }
+      const last = this.legacyReported[field] ?? 0;
+      let delta = reported >= last ? reported - last : reported;
+      this.legacyReported[field] = reported;
+      // Sparse cumulative reports can classify input already billed by an earlier step.
+      // Allocate only from uncached input so each step keeps its original input total.
+      for (let i = pending.length; i >= 0 && (i === pending.length || delta > 0); i--) {
+        const candidate = i === pending.length ? entry : pending[i];
+        const prior = candidate.step;
+        const classified = Math.min(prior.uncachedInputTokens, delta);
+        candidate.step = {
+          ...prior,
+          uncachedInputTokens: prior.uncachedInputTokens - classified,
+          [field]: classified,
+        };
+        if (candidate !== entry) this.recordStep(candidate.turn, candidate.step, prior);
+        delta -= classified;
+      }
+      pending.length = 0;
+    }
+    const matches = this.legacyMatches.get(turn);
+    if (reasoningTokens !== undefined) {
+      const last = this.legacyReported.reasoningTokens ?? 0;
+      const delta = reasoningTokens >= last ? reasoningTokens - last : reasoningTokens;
+      this.legacyReported.reasoningTokens = reasoningTokens;
+      if (input + output > 0) entry.step.reasoningTokens = delta;
+      else if (delta > 0 && matches?.length) {
+        const candidate = matches[matches.length - 1];
+        const prior = candidate.step;
+        candidate.step = { ...prior, reasoningTokens: (prior.reasoningTokens ?? 0) + delta };
+        this.recordStep(turn, candidate.step, prior);
+      }
+    }
+    if (input + output === 0) return;
+    turn.addModel(entry.step.model);
+    this.recordStep(turn, entry.step);
+    if (matches) matches.push(entry);
+    else this.legacyMatches.set(turn, [entry]);
+    if (timestampMs !== null) this.timed(output, at);
+  }
+
+  private takeLegacyMatch(turn: TurnUsageAccumulator, responseId: string, usage: Usage, timestampMs: number | null) {
+    const entries = this.legacyMatches.get(turn);
+    if (!entries) return undefined;
+    let index = entries.findLastIndex((entry) => entry.responseId === responseId);
+    if (index < 0) {
+      // Old rollouts usually lack response IDs. Match only nearby records from the same turn.
+      index = entries.findLastIndex(({ responseId, step }) =>
+        responseId === undefined && stepUsage(step).input === usage.input && step.outputTokens === usage.output &&
+        (timestampMs === null || step.timestampMs == null || Math.abs(timestampMs - step.timestampMs) <= 2000),
+      );
+    }
+    if (index < 0) return undefined;
+    const [entry] = entries.splice(index, 1);
+    if (entries.length === 0) this.legacyMatches.delete(turn);
+    return entry.step;
+  }
+
   private codex(row: RecordValue) {
     const p = record(row.payload),
       at = time(row.timestamp);
-    if (row.type === "session_meta" || row.type === "turn_context") {
+    if (row.type === "session_meta") {
       this.currentCodexModel = modelName(p.model) || this.currentCodexModel;
     }
     const timestampMs = Number.isFinite(at) ? at : null;
     if (row.type === "event_msg") {
       if (p.type === "task_started") {
-        this.turn = typeof p.turn_id === "string" ? p.turn_id : String(row.timestamp);
         this.codexTurn = typeof p.turn_id === "string" ? p.turn_id : Symbol();
         const turn = this.usageTurn(this.codexTurn);
+        this.currentCodexModel = modelName(p.model) || this.currentCodexModel;
+        if (this.currentCodexModel) this.turnModels.set(this.codexTurn, this.currentCodexModel);
+        turn.addModel(p.model);
         if (typeof this.codexTurn === "symbol" && typeof row.timestamp === "string") {
           turn.identify(row.timestamp);
         }
@@ -352,7 +499,11 @@ export class SessionFold {
       }
       if (p.type === "task_complete" || p.type === "task_completed" || p.type === "turn_aborted") {
         const turnId = typeof p.turn_id === "string" ? p.turn_id : this.codexTurn;
-        this.usageTurn(turnId).complete(epochMs(p.completed_at) ?? at);
+        if (typeof this.codexTurn === "symbol" && !this.usageTurns.has(turnId)) this.identifyCodexTurn(turnId);
+        const turn = this.usageTurn(turnId);
+        turn.complete(epochMs(p.completed_at) ?? at);
+        if (p.type !== "turn_aborted") turn.setClosed(true);
+        if (turnId !== this.codexTurn) return;
         this.boundary = NaN;
         this.pendingTools.clear();
         this.requestStart = null;
@@ -374,54 +525,21 @@ export class SessionFold {
       if (p.type !== "token_count") return;
       const turn = this.usageTurn(this.codexTurn);
       turn.complete(at);
-      if (this.modern) return;
-      const info = record(p.info);
-      if (!info.total_token_usage) return;
-      const { usage: u, optional } = codexUsage(info.total_token_usage);
-      const prev = this.lastCumulative;
-      if (prev && u.input === prev.input && u.output === prev.output) return;
-      // Old clients can reset their cumulative counters at compaction/resume.
-      const reset = prev !== null && (u.input < prev.input || u.output < prev.output);
-      if (reset) {
-        for (const k of Object.keys(u) as (keyof Usage)[]) this.legacyResets[k] += prev[k];
-        this.legacyReported = {};
-      }
-      for (const field of optionalTokens) {
-        const value = optional[field];
-        if (value === undefined) continue;
-        const last = this.legacyReported[field] ?? 0;
-        optional[field] = value >= last ? value - last : value;
-        this.legacyReported[field] = value;
-      }
-      turn.addStep({
-        ...codexStep(
-          !prev || reset ? u.input : u.input - prev.input,
-          !prev || reset ? u.output : u.output - prev.output,
-          optional,
-        ),
-        model: this.currentCodexModel,
-        timestampMs,
-      });
-      this.lastCumulative = u;
-      this.legacyUsage = {
-        input: u.input + this.legacyResets.input,
-        cached: u.cached + this.legacyResets.cached,
-        write: u.write + this.legacyResets.write,
-        output: u.output + this.legacyResets.output,
-      };
-      const output = prev && u.output >= prev.output ? u.output - prev.output : u.output;
-      this.legacySteps++;
-      this.stats.steps = this.legacySteps;
-      this.addTurn();
-      this.setUsage(this.legacyUsage);
-      this.timed(output, at);
+      if (!this.modern) this.legacyCount(turn, p, at, timestampMs);
+      return;
     }
     if (row.type === "turn_context") {
-      this.identifyCodexTurn(p.turn_id);
-      const turn = this.usageTurn(this.codexTurn);
+      const turnId = typeof p.turn_id === "string" ? p.turn_id : this.codexTurn;
+      if (!this.usageTurns.has(turnId)) this.identifyCodexTurn(turnId);
+      const model = modelName(p.model);
+      if (model) {
+        if (turnId === this.codexTurn) this.currentCodexModel = model;
+        this.turnModels.set(turnId, model);
+      }
+      const turn = this.usageTurn(turnId);
       turn.start(at);
-      turn.addModel(p.model);
-      if (Number.isFinite(at)) this.boundary = at;
+      turn.addModel(model);
+      if (turnId === this.codexTurn && Number.isFinite(at)) this.boundary = at;
     }
     if (row.type === "token_usage_record") {
       const id =
@@ -431,23 +549,29 @@ export class SessionFold {
         previousTurn.complete(at);
         return;
       }
+      const { usage, optional } = codexUsage(p.usage);
+      if (usage.input + usage.output === 0) return;
       if (!this.modern) {
         this.modern = true;
-        // Preserve billed history when a session is resumed with a newer Codex.
-        this.modernUsage = { ...this.legacyUsage };
+        this.legacyPending = { cachedTokens: [], cacheWriteTokens: [] };
       }
-      this.identifyCodexTurn(p.turn_id);
-      const turn = this.usageTurn(this.codexTurn);
+      const turnId = typeof p.turn_id === "string" ? p.turn_id : this.codexTurn;
+      if (!this.usageTurns.has(turnId)) this.identifyCodexTurn(turnId);
+      const turn = this.usageTurn(turnId);
+      const previous = this.takeLegacyMatch(turn, id, usage, timestampMs);
+      const model = modelName(p.model) || this.turnModels.get(turnId) || this.currentCodexModel;
+      if (model && !this.turnModels.has(turnId)) this.turnModels.set(turnId, model);
+      turn.addModel(model);
       turn.addMessage(p.response_id);
       turn.complete(at);
       this.responses.set(id, turn);
-      const { usage: u, optional } = codexUsage(p.usage);
-      turn.addStep({ ...codexStep(u.input, u.output, optional), model: this.currentCodexModel, timestampMs });
-      for (const k of Object.keys(u) as (keyof Usage)[]) this.modernUsage[k] += u[k];
-      this.stats.steps = this.legacySteps + this.responses.size;
-      this.addTurn();
-      this.setUsage(this.modernUsage);
-      this.timed(u.output, at);
+      for (const field of optionalTokens) optional[field] ??= previous?.[field];
+      this.recordStep(turn, {
+        ...codexStep(usage.input, usage.output, optional),
+        model,
+        timestampMs: timestampMs ?? previous?.timestampMs,
+      }, previous);
+      if (!previous && turnId === this.codexTurn && timestampMs !== null) this.timed(usage.output, at);
     }
     if (row.type === "response_item") {
       const userMessage = p.type === "message" && p.role !== "assistant";
@@ -488,8 +612,28 @@ export class SessionFold {
   private finishTool(id: string, end: number) {
     const start = this.pendingTools.get(id);
     if (start !== undefined && Number.isFinite(end - start))
-      this.stats.toolMs += Math.max(0, end - start);
+      this.counters.toolMs += Math.max(0, end - start);
     this.pendingTools.delete(id);
+  }
+
+  private updateClaudeClosure(turn: TurnUsageAccumulator, id: string, billed: boolean, stop: unknown) {
+    let state = this.claudeClosures.get(turn);
+    if (!state) {
+      state = { messages: new Map(), latest: undefined };
+      this.claudeClosures.set(turn, state);
+    }
+    if (billed) {
+      const previous = state.messages.has(id) ? state.messages.get(id) :
+        state.latest !== undefined && state.messages.get(state.latest) === false ? false : undefined;
+      if (!state.messages.has(id)) state.latest = id;
+      const closed = stop === "tool_use" || stop === null ? false :
+        stop === "end_turn" || stop === "stop_sequence" || stop === "max_tokens" ? true : previous;
+      state.messages.set(id, closed);
+    } else if (state.messages.delete(id) && id === state.latest) {
+      for (const messageId of state.messages.keys()) state.latest = messageId;
+      if (state.messages.size === 0) state.latest = undefined;
+    }
+    turn.setClosed(state.latest === undefined ? undefined : state.messages.get(state.latest));
   }
 
   private claudeRow(row: RecordValue) {
@@ -526,18 +670,15 @@ export class SessionFold {
     }
     if (typeof msg.id !== "string") return;
     this.claudeMsgTurn.set(msg.id, turnId);
-    if (!msg.usage) return;
-    for (const block of content) {
-      if (
-        block.type === "tool_use" &&
-        typeof block.id === "string" &&
-        !this.pendingTools.has(block.id)
-      )
-        this.pendingTools.set(block.id, at);
+    const previousStep = this.claudeSteps.get(msg.id);
+    if (!msg.usage) {
+      if (previousStep && stepUsage(previousStep).input + previousStep.outputTokens > 0) {
+        this.updateClaudeClosure(turn, msg.id, true, msg.stop_reason);
+      }
+      return;
     }
     const raw = record(msg.usage);
     const creation = record(raw.cache_creation);
-    const previousStep = this.claudeSteps.get(msg.id);
     const reported = {
       uncachedInputTokens: reportedCount(raw.input_tokens),
       cachedTokens: reportedCount(raw.cache_read_input_tokens),
@@ -566,18 +707,32 @@ export class SessionFold {
       model: model && model !== "<synthetic>" ? model : previousStep?.model,
       timestampMs: Number.isFinite(at) ? at : null,
     };
+    const u = stepUsage(step);
+    const billed = u.input + u.output > 0;
+    if (!billed && !previousStep) return;
+    for (const block of content) {
+      if (billed && block.type === "tool_use" && typeof block.id === "string" && !this.pendingTools.has(block.id)) {
+        this.pendingTools.set(block.id, at);
+      }
+    }
     this.claudeSteps.set(msg.id, step);
-    turn.addStep(step, previousStep);
-    const u: Usage = {
-      input:
-        step.uncachedInputTokens +
-        (step.cachedTokens ?? 0) +
-        (step.cacheWriteTokens ?? 0),
-      cached: step.cachedTokens ?? 0,
-      write: step.cacheWriteTokens ?? 0,
-      output: step.outputTokens,
-    };
-    const prev = this.claude.get(msg.id);
+    this.recordStep(turn, step, previousStep);
+    this.updateClaudeClosure(turn, msg.id, billed, msg.stop_reason);
+    const prior = this.claudeTimings.get(msg.id);
+    if (!billed) {
+      if (prior) {
+        this.counters.modelMs -= prior.ms;
+        this.counters.timedOutputTokens -= prior.tokens;
+        this.claudeTimings.delete(msg.id);
+      }
+      const ttft = this.claudeTtft.get(msg.id);
+      if (ttft !== undefined) {
+        this.counters.ttftMs -= ttft;
+        this.counters.ttftSteps--;
+        this.claudeTtft.delete(msg.id);
+      }
+      return;
+    }
     let timing = this.claudeStarts.get(msg.id);
     if (!timing) {
       let parent = typeof row.parentUuid === "string" ? row.parentUuid : null;
@@ -598,18 +753,10 @@ export class SessionFold {
       timing = { start, first };
       this.claudeStarts.set(msg.id, timing);
     }
-    this.claude.set(msg.id, u);
-    this.stats.inputTokens += u.input - (prev?.input ?? 0);
-    this.stats.cachedTokens += u.cached - (prev?.cached ?? 0);
-    this.stats.cacheWriteTokens += u.write - (prev?.write ?? 0);
-    this.stats.outputTokens += u.output - (prev?.output ?? 0);
-    this.stats.steps = this.claude.size;
-    this.addTurn();
-    const prior = this.claudeTimings.get(msg.id);
     const ms = at - timing.start;
     if (Number.isFinite(ms) && ms > 0) {
-      this.stats.modelMs += ms - (prior?.ms ?? 0);
-      this.stats.timedOutputTokens += u.output - (prior?.tokens ?? 0);
+      this.counters.modelMs += ms - (prior?.ms ?? 0);
+      this.counters.timedOutputTokens += u.output - (prior?.tokens ?? 0);
       this.claudeTimings.set(msg.id, { tokens: u.output, ms });
     }
     const first = timing.first === null ? NaN : timing.first - timing.start;
@@ -621,9 +768,9 @@ export class SessionFold {
       first > 0 &&
       first <= ms
     ) {
-      this.claudeTtft.add(msg.id);
-      this.stats.ttftMs += first;
-      this.stats.ttftSteps++;
+      this.claudeTtft.set(msg.id, first);
+      this.counters.ttftMs += first;
+      this.counters.ttftSteps++;
     }
   }
 }

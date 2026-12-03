@@ -8,15 +8,7 @@ import { Platform } from "react-native";
 import { StatsPanel } from "./client/panel";
 import { installFooter } from "./client/web";
 import { messages } from "./client/messages";
-import { formatUsd } from "./shared/pricing";
-import {
-  cachePercent,
-  formatDuration,
-  formatTokens,
-  readStats,
-  totalTokens,
-  type Stats,
-} from "./shared/stats";
+import { formatDuration, readStats, type Stats } from "./shared/stats";
 import {
   TURN_USAGE_ROW_KIND,
   TURN_USAGE_ROW_VERSION,
@@ -25,19 +17,65 @@ import {
 import { ActivityPopover, UsagePopover } from "./client/popover";
 import { TurnUsageRow } from "./client/turn-usage-row";
 import { ThemeBridge } from "./client/theme-bridge";
-import { getTheme, subscribeTheme } from "./client/theme-state";
-import { StatsCache } from "./client/cache";
+import { getTheme, resetTheme, subscribeTheme } from "./client/theme-state";
+import { bindActiveCache, StatsCache } from "./client/cache";
 import { statIcon } from "./client/native-icon";
 import { HarnessSettings } from "./client/settings";
-import { getPreferences, subscribePreferences } from "./client/preferences";
+import {
+  getPreferences,
+  resetPreferences,
+  subscribePreferences,
+} from "./client/preferences";
+import { buildMobilePillLabels } from "./client/view-models";
 import type { HarnessPreferences } from "./shared/preferences";
+
+const INITIAL_PREFETCH_LIMIT = 24;
+
+interface AgentListSnapshotLike {
+  entries: ReadonlyArray<{
+    agent: {
+      id: string;
+      workspaceId?: string | null;
+      archivedAt?: string | null;
+    };
+  }>;
+  pageInfo?: {
+    hasMore?: boolean;
+    nextCursor?: string | null;
+  };
+  hasMore?: boolean;
+  nextCursor?: string | null;
+}
+
+function snapshotHasMore(snapshot: AgentListSnapshotLike): boolean {
+  return Boolean(
+    snapshot.pageInfo?.hasMore ||
+      snapshot.pageInfo?.nextCursor ||
+      snapshot.hasMore ||
+      snapshot.nextCursor,
+  );
+}
 
 export default function contribute(client: PluginClientContext) {
   const lifetime = new AbortController();
   const agents = new Map<string, string>();
+  const agentListeners = new Set<() => void>();
   const cache = new StatsCache((agentId) => client.rpc(readStats, { agentId }));
+  const unbindCache = bindActiveCache(cache);
   const pills = new Map<string, PluginButtonRegistration>();
+  const pillLabels = new Map<string, { activity?: string; usage?: string }>();
   let currentPreferences = getPreferences();
+
+  const notifyAgentsChanged = () => {
+    for (const listener of agentListeners) listener();
+  };
+  const subscribeAgents = (listener: () => void) => {
+    agentListeners.add(listener);
+    return () => {
+      agentListeners.delete(listener);
+    };
+  };
+
   const removeSettings = client.addSettingsScreen({
     id: "settings",
     title: messages.message("title"),
@@ -49,11 +87,10 @@ export default function contribute(client: PluginClientContext) {
     title: messages.message("title"),
     Component: ThemeBridge,
   });
-  const removePanel = client.addWorkspacePanel({
+  const removePanel = client.addAgentPanel({
     id: "stats",
     title: messages.message("title"),
     icon: "Gauge",
-    context: "agent",
     Component: StatsPanel,
   });
   const removeCommand = client.addCommandCenterItem({
@@ -75,6 +112,7 @@ export default function contribute(client: PluginClientContext) {
       showFooter: currentPreferences.enabled,
       showTurnUsage: currentPreferences.turnUsageEnabled,
       hasAgent: (id) => agents.has(id),
+      subscribeAgents,
       read: (agentId) => cache.read(agentId),
       peek: (agentId) => cache.peek(agentId),
       theme: getTheme,
@@ -112,6 +150,7 @@ export default function contribute(client: PluginClientContext) {
       }),
     });
   let removeFooter = createFooter();
+
   const removePreferences = subscribePreferences((value) => {
     const changedPlacement = currentPreferences.mobilePlacement !== value.mobilePlacement;
     const changedFooter =
@@ -125,57 +164,73 @@ export default function contribute(client: PluginClientContext) {
     if (!value.enabled || changedPlacement) {
       for (const pill of pills.values()) pill.remove();
       pills.clear();
+      pillLabels.clear();
     }
-    if (value.enabled || value.turnUsageEnabled)
-      for (const [id, workspaceId] of agents) register({ id, workspaceId });
+    if (value.enabled || value.turnUsageEnabled) {
+      let prefetched = 0;
+      for (const [id, workspaceId] of agents) {
+        const shouldPrefetch = prefetched < INITIAL_PREFETCH_LIMIT;
+        if (shouldPrefetch) prefetched++;
+        register({ id, workspaceId }, shouldPrefetch);
+      }
+    }
   });
+
   function removePills(id: string) {
     for (const kind of ["activity", "usage"]) {
       pills.get(`${id}:${kind}`)?.remove();
       pills.delete(`${id}:${kind}`);
     }
+    pillLabels.delete(id);
   }
+
   function removeAgent(id: string) {
-    agents.delete(id);
+    const existed = agents.delete(id);
+    cache.invalidate(id);
     removePills(id);
+    return existed;
   }
-  function register(agent: {
-    id: string;
-    workspaceId?: string | null;
-    archivedAt?: string | null;
-  }) {
+
+  function register(
+    agent: {
+      id: string;
+      workspaceId?: string | null;
+      archivedAt?: string | null;
+    },
+    allowPrefetch = true,
+  ): boolean {
     if (!agent.workspaceId || agent.archivedAt) {
-      removeAgent(agent.id);
-      return;
+      return removeAgent(agent.id);
     }
-    const newlySeen = !agents.has(agent.id);
-    if (agents.get(agent.id) !== agent.workspaceId) removePills(agent.id);
+    const previousWorkspace = agents.get(agent.id);
+    const newlySeen = previousWorkspace === undefined;
+    if (previousWorkspace !== agent.workspaceId) removePills(agent.id);
     agents.set(agent.id, agent.workspaceId);
     if (!currentPreferences.enabled && !currentPreferences.turnUsageEnabled) {
       removePills(agent.id);
-      return;
+      return newlySeen || previousWorkspace !== agent.workspaceId;
     }
-    if (newlySeen || !cache.peek(agent.id)) cache.prefetch(agent.id);
+    if (allowPrefetch && (newlySeen || !cache.peek(agent.id))) cache.prefetch(agent.id);
     if (!currentPreferences.enabled) {
       removePills(agent.id);
-      return;
+      return newlySeen || previousWorkspace !== agent.workspaceId;
     }
     if (Platform.OS !== "web" && !pills.has(`${agent.id}:activity`)) {
       const updateLabels = (stats: Stats) => {
         if (lifetime.signal.aborted || stats.source !== "session") return;
-        const cacheHit = cachePercent(stats);
-        pills
-          .get(`${agent.id}:activity`)
-          ?.update({
-            label: client.i18n.t(messages, "counts", { turns: stats.turns, steps: stats.steps }),
-          });
-        pills
-          .get(`${agent.id}:usage`)
-          ?.update({
-            label: stats.cost
-              ? `${formatTokens(totalTokens(stats))} tok · ${formatUsd(stats.cost.totalUsd, "compact")}`
-              : `${formatTokens(totalTokens(stats))} tok${cacheHit === null ? "" : ` · ${cacheHit}%`}`,
-          });
+        const next = buildMobilePillLabels(stats, {
+          counts: (turns, steps) => client.i18n.t(messages, "counts", { turns, steps }),
+        });
+        const prev = pillLabels.get(agent.id);
+        if (prev?.activity !== next.activity) {
+          pills.get(`${agent.id}:activity`)?.update({ label: next.activity });
+        }
+        if (prev?.usage !== next.usage) {
+          pills.get(`${agent.id}:usage`)?.update({ label: next.usage });
+        }
+        if (prev?.activity !== next.activity || prev?.usage !== next.usage) {
+          pillLabels.set(agent.id, next);
+        }
       };
       // The source patch adds this optional field. Older clients keep their track placement.
       const addPill = (
@@ -208,7 +263,7 @@ export default function contribute(client: PluginClientContext) {
           button: {
             title: messages.message("tokenTitle"),
             label: messages.message("tokenTitle"),
-            icon: statIcon("usage", updateLabels, () => cache.peek(agent.id)),
+            icon: statIcon("usage"),
             behavior: { kind: "popover", Content: UsagePopover },
           },
         }),
@@ -216,22 +271,42 @@ export default function contribute(client: PluginClientContext) {
       const cached = cache.peek(agent.id);
       if (cached) updateLabels(cached);
     }
+    return newlySeen || previousWorkspace !== agent.workspaceId;
   }
+
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
     .then(({ subscription }) => {
       if (lifetime.signal.aborted) return;
       subscription.subscribe({
-        snapshot: ({ entries }) => {
-          const present = new Set(entries.map(({ agent }) => agent.id));
-          for (const id of agents.keys()) if (!present.has(id)) removeAgent(id);
-          for (const { agent } of entries) register(agent);
+        snapshot: (snapshot) => {
+          if (lifetime.signal.aborted) return;
+          const entries = snapshot.entries;
+          if (!snapshotHasMore(snapshot as AgentListSnapshotLike)) {
+            const present = new Set(entries.map(({ agent }) => agent.id));
+            for (const id of agents.keys()) {
+              if (!present.has(id)) removeAgent(id);
+            }
+          }
+          let prefetched = 0;
+          for (const { agent } of entries) {
+            const eligible = Boolean(agent.workspaceId && !agent.archivedAt);
+            const allowPrefetch = eligible && prefetched < INITIAL_PREFETCH_LIMIT;
+            if (allowPrefetch) prefetched++;
+            register(agent, allowPrefetch);
+          }
+          notifyAgentsChanged();
         },
         update: (message) => {
           if (lifetime.signal.aborted || message.type !== "agent_update") return;
           const change = message.payload;
-          if (change.kind === "upsert") register(change.agent);
-          else removeAgent(change.agentId);
+          if (change.kind === "upsert") {
+            const changed = register(change.agent, true);
+            if (changed) notifyAgentsChanged();
+          } else {
+            const removed = removeAgent(change.agentId);
+            if (removed) notifyAgentsChanged();
+          }
         },
       });
     })
@@ -239,8 +314,10 @@ export default function contribute(client: PluginClientContext) {
       if (!lifetime.signal.aborted)
         console.error("[harness-stats] Agent observation failed", error);
     });
+
   return () => {
     lifetime.abort();
+    unbindCache();
     cache.clear();
     removeFooter();
     removeThemeBridge();
@@ -251,6 +328,10 @@ export default function contribute(client: PluginClientContext) {
     removePanel();
     for (const pill of pills.values()) pill.remove();
     pills.clear();
+    pillLabels.clear();
     agents.clear();
+    agentListeners.clear();
+    resetPreferences();
+    resetTheme();
   };
 }

@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SessionFold } from "../server/fold";
+import { isTurnClosed } from "../server/turn-closure";
 import { valuesSchema } from "../shared/preferences";
 import {
-  cachePercent, emptyStats, formatCacheHitPercent, formatDuration, formatExactTokens,
+  cachePercent, emptyStats, formatCacheHitPercent, formatDuration, formatExactTokens, formatTokens,
   statsSchema, totalTokens, turnCachePercent, turnUsageSchema,
 } from "../shared/stats";
 
@@ -459,12 +460,12 @@ test("Codex turn usage tracks billed steps, routes, ids and timing in log order"
     {
       turnId: "t2", turnNumber: 2, messageIds: ["r3"],
       startedAtMs: 1_700_000_000_000, completedAtMs: 1_700_000_005_000,
-      routes: [{ provider: "codex", model: "fallback-model" }],
+      routes: [{ provider: "codex", model: "model-a" }],
       steps: 1, inputTokens: 10, uncachedInputTokens: 10, outputTokens: 5, totalTokens: 15,
     },
   ]);
-  assert.equal(stats.steps, 4);
-  assert.equal(stats.turns, 3);
+  assert.equal(stats.steps, 3);
+  assert.equal(stats.turns, 2);
   fold.apply(message("assistant-2", 29));
   assert.deepEqual(fold.stats.turnUsages[1].messageIds, ["r3", "assistant-2"]);
   assert.deepEqual(stats.turnUsages[1].messageIds, ["r3"]);
@@ -579,5 +580,155 @@ test("Claude updates the original turn when streamed blocks arrive after a new p
       steps: 1, inputTokens: 40, uncachedInputTokens: 40, cachedTokens: 0, outputTokens: 20, totalTokens: 60,
     },
   ]);
-  assert.equal(stats.steps, 4);
+  assert.equal(stats.steps, 3);
+});
+
+test("token and duration formatting promote rounded values at unit boundaries", () => {
+  for (const [value, label] of [
+    [999, "999"], [1_000, "1K"], [999_949, "999.9K"], [999_950, "1M"],
+    [999_949_999, "999.9M"], [999_950_000, "1B"],
+  ] as const) assert.equal(formatTokens(value), label);
+  assert.equal(formatDuration(59_949), "59.9 s");
+  assert.equal(formatDuration(59_950), "1m 0s");
+  assert.equal(formatDuration(59_960, "zh-CN"), "1分0秒");
+});
+
+test("late Codex usage prices the original turn without moving response items or timing", () => {
+  const fold = new SessionFold("codex");
+  fold.apply(event("task_started", 1, { turn_id: "old" }));
+  fold.apply({ type: "turn_context", timestamp: at(1), payload: { turn_id: "old", model: "gpt-5.4-nano" } });
+  fold.apply(event("task_complete", 3, { turn_id: "old" }));
+  fold.apply(event("task_started", 5, { turn_id: "new", model: "gpt-5.4-mini" }));
+  fold.apply(response("old-response", 6, "old"));
+  fold.apply(event("task_completed", 6, { turn_id: "old" }));
+  fold.apply({
+    type: "response_item", timestamp: at(7),
+    payload: { type: "message", role: "assistant", id: "new-message" },
+  });
+  fold.apply({ ...response("new-response", 8, "new"), payload: {
+    ...response("new-response", 8, "new").payload, model: "gpt-5-nano",
+  } });
+  const [old, next] = fold.snapshot().turnUsages;
+  assert.deepEqual(old.messageIds, ["old-response"]);
+  assert.deepEqual(next.messageIds, ["new-message", "new-response"]);
+  assert.deepEqual(old.routes.map(({ model }) => model), ["gpt-5.4-nano"]);
+  assert.deepEqual(next.routes.map(({ model }) => model), ["gpt-5.4-mini", "gpt-5-nano"]);
+  assert.equal(old.cost?.ratesPerMillion?.uncachedInput, 0.2);
+  assert.equal(next.cost?.ratesPerMillion?.uncachedInput, 0.05);
+  assert.equal(fold.stats.modelMs, 3000);
+  assert.equal(isTurnClosed(old), true);
+  assert.equal(isTurnClosed(next), false);
+  fold.apply(event("task_completed", 9, { turn_id: "new" }));
+  assert.equal(isTurnClosed(fold.snapshot().turnUsages[1]), true);
+  assert.equal(isTurnClosed(next), false);
+  assert.equal(isTurnClosed(statsSchema.parse(fold.snapshot()).turnUsages[1]), undefined);
+});
+
+test("sparse legacy Codex reports reclassify earlier input and keep the latest reported totals", () => {
+  const fold = new SessionFold("codex");
+  const legacy = (seconds: number, total: object) =>
+    event("token_count", seconds, { info: { total_token_usage: total } });
+  fold.apply(event("task_started", 1, { turn_id: "first" }));
+  fold.apply(legacy(2, { ...usage(100, 40, 10), reasoning_output_tokens: 4 }));
+  fold.apply(event("task_started", 3, { turn_id: "second" }));
+  fold.apply(legacy(4, { input_tokens: 200, output_tokens: 20 }));
+  assert.equal(fold.stats.cachedTokens, 40);
+  fold.apply(event("task_started", 5, { turn_id: "third" }));
+  fold.apply(legacy(6, { ...usage(220, 150, 30), reasoning_output_tokens: 16 }));
+  const { inputTokens, cachedTokens, turnUsages } = fold.snapshot("gpt-5");
+  assert.equal(inputTokens, 220);
+  assert.equal(cachedTokens, 150);
+  assert.deepEqual(turnUsages.map((turn) => turn.inputTokens), [100, 100, 20]);
+  assert.deepEqual(turnUsages.map((turn) => turn.cachedTokens), [40, 90, 20]);
+  assert.deepEqual(turnUsages.map((turn) => turn.reasoningTokens), [4, undefined, 12]);
+});
+
+test("Codex deduplicates compatibility records in both orders while retaining equal-usage history", () => {
+  for (const legacyFirst of [true, false]) {
+    const fold = new SessionFold("codex", "gpt-5");
+    const tokens = usage(100, 40, 10);
+    const legacy = (seconds: number, totals: object) =>
+      event("token_count", seconds, { info: { total_token_usage: totals } });
+    const modern = {
+      type: "token_usage_record", timestamp: at(11),
+      payload: { turn_id: "modern", response_id: "modern-result", model: "gpt-5.4-nano", usage: tokens },
+    };
+    fold.apply(event("task_started", 1, { turn_id: "legacy" }));
+    fold.apply(legacy(2, tokens));
+    fold.apply(event("task_complete", 3, { turn_id: "legacy" }));
+    fold.apply(event("task_started", 10, { turn_id: "modern" }));
+    const compatible = legacy(11, usage(200, 80, 20));
+    for (const row of legacyFirst ? [compatible, modern] : [modern, compatible]) fold.apply(row);
+    const stats = fold.snapshot();
+    assert.equal(stats.steps, 2);
+    assert.equal(stats.turns, 2);
+    assert.equal(stats.inputTokens, 200);
+    assert.equal(stats.outputTokens, 20);
+    assert.equal(stats.modelMs, 2000);
+    assert.equal(stats.turnUsages[1].cost?.ratesPerMillion?.uncachedInput, 0.2);
+    assert.deepEqual(stats.turnUsages[1].messageIds, ["modern-result"]);
+  }
+});
+
+test("Codex matches explicit legacy response IDs even when modern usage arrives much later", () => {
+  const fold = new SessionFold("codex");
+  fold.apply(event("task_started", 1, { turn_id: "old" }));
+  fold.apply(event("token_count", 2, { info: { response_id: "late", total_token_usage: usage(1000, 600, 100) } }));
+  fold.apply(event("token_count", 3, { info: { total_token_usage: usage(2000, 1200, 200) } }));
+  fold.apply(event("task_complete", 4, { turn_id: "old" }));
+  fold.apply(event("task_started", 10, { turn_id: "new" }));
+  fold.apply(response("late", 20, "old"));
+  fold.apply(response("current", 21, "new"));
+  assert.deepEqual(fold.snapshot().turnUsages.map((turn) => turn.steps), [2, 1]);
+  assert.equal(fold.stats.inputTokens, 3000);
+  assert.equal(fold.stats.outputTokens, 300);
+});
+
+test("empty Claude synthetic responses and late billed updates do not invent turns or time", () => {
+  const fold = new SessionFold("claude");
+  const user = (uuid: string, seconds: number) => ({ type: "user", uuid, timestamp: at(seconds) });
+  const message = (id: string, seconds: number, input: number, output: number, stop_reason: string) => ({
+    type: "assistant", timestamp: at(seconds),
+    message: { id, stop_reason, usage: { input_tokens: input, output_tokens: output } },
+  });
+  fold.apply(user("a", 1));
+  fold.apply(message("reply", 2, 10, 5, "tool_use"));
+  assert.equal(isTurnClosed(fold.snapshot().turnUsages[0]), false);
+  fold.apply(user("b", 3));
+  fold.apply(message("reply", 4, 10, 10, "end_turn"));
+  assert.equal(isTurnClosed(fold.snapshot().turnUsages[0]), true);
+  fold.apply(message("synthetic", 1000, 0, 0, "end_turn"));
+  assert.equal(fold.stats.turns, 1);
+  assert.equal(fold.stats.steps, 1);
+  assert.equal(fold.stats.modelMs, 3000);
+  fold.apply(message("reply", 1001, 0, 0, "end_turn"));
+  assert.equal(fold.stats.turns, 0);
+  assert.equal(fold.stats.steps, 0);
+  assert.equal(fold.stats.modelMs, 0);
+});
+
+test("undated steps use turn dates and unchanged historical turns reuse immutable snapshots", (t) => {
+  const cutover = Date.UTC(2026, 11, 1);
+  t.mock.method(Date, "now", () => cutover + 1000);
+  const fold = new SessionFold("codex", "gemini-4-argon");
+  fold.apply(event("task_started", cutover / 1000 - 5, { turn_id: "historical" }));
+  fold.apply({ ...response("past", 0, "historical"), timestamp: undefined });
+  fold.apply(event("task_complete", cutover / 1000 - 3, { turn_id: "historical" }));
+  const historical = fold.snapshot().turnUsages[0];
+  assert.equal(historical.cost?.ratesPerMillion?.output, 10);
+  const override = fold.snapshot("gemini-4-neon").turnUsages[0];
+  assert.equal(override.cost?.ratesPerMillion?.output, 15);
+  assert.equal(fold.snapshot(" ").turnUsages[0], historical);
+  assert.throws(() => historical.messageIds.push("changed"), TypeError);
+  assert.throws(() => { historical.routes[0].model = "changed"; }, TypeError);
+  assert.throws(() => { historical.cost!.ratesPerMillion!.output = 99; }, TypeError);
+  fold.apply(event("task_started", cutover / 1000 + 1, { turn_id: "current" }));
+  fold.apply(response("new", cutover / 1000 + 2, "current"));
+  assert.equal(fold.snapshot().turnUsages[0], historical);
+  assert.equal(fold.snapshot().turnUsages[1].cost?.ratesPerMillion?.output, 20);
+
+  const completedOnly = new SessionFold("codex", "gemini-4-argon");
+  completedOnly.apply({ ...response("past", 0), timestamp: undefined });
+  completedOnly.apply(event("task_complete", cutover / 1000 - 1));
+  assert.equal(completedOnly.snapshot().turnUsages[0].cost?.ratesPerMillion?.output, 10);
 });

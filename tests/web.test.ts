@@ -2324,3 +2324,532 @@ test("Turn usage button stays single-line compact and folds to icon-only on narr
     }
   }
 });
+
+test("showFooter:false + showTurnUsage:true rejects stale RPC from previous agent on switch and leaves 0 buttons on dispose", async () => {
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-a" aria-selected="true">Agent A</button>
+        <button data-testid="workspace-tab-agent_agent-b" aria-selected="false">Agent B</button>
+        <div data-testid="agent-chat-scroll">
+          ${renderTurnFooterHtml({ rowId: "msg-shared", messageId: "msg-shared" })}
+        </div>
+        <div><div data-testid="message-input-root"><textarea></textarea></div></div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window;
+  const doc = win.document;
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      return { left: 200, right: 360, top: 600, bottom: 624, width: 160, height: 24 };
+    },
+  });
+
+  let resolveA!: (stats: ReturnType<typeof emptyStats>) => void;
+  const promiseA = new Promise<ReturnType<typeof emptyStats>>((resolve) => {
+    resolveA = resolve;
+  });
+  const statsB = {
+    ...emptyStats("codex"),
+    turns: 1,
+    steps: 1,
+    turnUsages: [],
+  };
+
+  const dispose = installFooter({
+    isWeb: true,
+    showFooter: false,
+    showTurnUsage: true,
+    hasAgent: (id) => id === "agent-a" || id === "agent-b",
+    read: (id) => (id === "agent-a" ? promiseA : Promise.resolve(statsB)),
+    copy: () => fullCopy,
+  });
+
+  try {
+    // Switch from Agent A to Agent B while Agent A's RPC is still in-flight
+    const tabA = doc.querySelector('[data-testid="workspace-tab-agent_agent-a"]')!;
+    const tabB = doc.querySelector('[data-testid="workspace-tab-agent_agent-b"]')!;
+    tabA.setAttribute("aria-selected", "false");
+    tabB.setAttribute("aria-selected", "true");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    // Agent A's stale RPC resolves late with turn 1
+    resolveA({
+      ...emptyStats("codex"),
+      turns: 1,
+      steps: 1,
+      turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["msg-shared"], totalTokens: 9999 })],
+    });
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Must NOT inject Agent A's button into Agent B's chat
+    assert.equal(doc.querySelectorAll("[data-harness-turn-usage-button]").length, 0);
+
+    dispose();
+    assert.equal(doc.querySelectorAll("[data-harness-turn-usage-button]").length, 0);
+  } finally {
+    dispose();
+    win.close();
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("RetainedPanel attribute-only tab switch triggers immediate refresh while unrelated button hover style is ignored", async () => {
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-a" aria-selected="true">Agent A</button>
+        <button data-testid="workspace-tab-agent_agent-b" aria-selected="false">Agent B</button>
+        <button id="unrelated-hover-btn">Hover me</button>
+        <div id="panel-a">
+          <div data-testid="agent-chat-scroll">
+            ${renderTurnFooterHtml({ rowId: "row-a", messageId: "row-a" })}
+          </div>
+          <div><div data-testid="message-input-root" id="input-a"><textarea></textarea></div></div>
+        </div>
+        <div id="panel-b" style="display: none">
+          <div data-testid="agent-chat-scroll">
+            ${renderTurnFooterHtml({ rowId: "row-b", messageId: "row-b" })}
+          </div>
+          <div><div data-testid="message-input-root" id="input-b"><textarea></textarea></div></div>
+        </div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window;
+  const doc = win.document;
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      return { left: 200, right: 360, top: 600, bottom: 624, width: 160, height: 24 };
+    },
+  });
+
+  const reads: string[] = [];
+  const dispose = installFooter({
+    isWeb: true,
+    hasAgent: (id) => id === "agent-a" || id === "agent-b",
+    read: async (id) => {
+      reads.push(id);
+      return {
+        ...emptyStats("codex"),
+        turns: 1,
+        steps: 1,
+        turnUsages: [
+          makeTurn({
+            turnNumber: id === "agent-a" ? 1 : 2,
+            messageIds: [id === "agent-a" ? "row-a" : "row-b"],
+            totalTokens: id === "agent-a" ? 1200 : 3400,
+          }),
+        ],
+      };
+    },
+    copy: () => fullCopy,
+  });
+
+  try {
+    await flush();
+    assert.deepEqual(reads, ["agent-a"]);
+    assert.ok(doc.querySelector('#panel-a [data-harness-turn-usage-button="1"]'));
+    assert.equal(doc.querySelector("#panel-b [data-harness-turn-usage-button]"), null);
+
+    // Track calls to querySelectorAll via unrelated hover style mutation
+    let qsaCount = 0;
+    const origQsa = doc.querySelectorAll.bind(doc);
+    doc.querySelectorAll = ((selector: string) => {
+      if (selector === '[data-testid="message-input-root"]') qsaCount++;
+      return origQsa(selector);
+    }) as typeof doc.querySelectorAll;
+
+    const unrelated = doc.querySelector<HTMLElement>("#unrelated-hover-btn")!;
+    unrelated.setAttribute("style", "background: red");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(qsaCount, 0, "unrelated button style mutation must not trigger tick");
+
+    // Switch RetainedPanel purely via attribute changes (aria-selected + style display)
+    doc.querySelector('[data-testid="workspace-tab-agent_agent-a"]')!.setAttribute("aria-selected", "false");
+    doc.querySelector('[data-testid="workspace-tab-agent_agent-b"]')!.setAttribute("aria-selected", "true");
+    doc.querySelector<HTMLElement>("#panel-a")!.style.display = "none";
+    doc.querySelector<HTMLElement>("#panel-b")!.style.display = "";
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.deepEqual(reads, ["agent-a", "agent-b"]);
+    assert.equal(doc.querySelector("#panel-a [data-harness-turn-usage-button]"), null);
+    assert.ok(doc.querySelector('#panel-b [data-harness-turn-usage-button="2"]'));
+    assert.equal(
+      doc.querySelector("[data-harness-stats]")?.getAttribute("data-harness-stats"),
+      "agent-b",
+    );
+  } finally {
+    dispose();
+    win.close();
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("visibilitychange returning to visible triggers immediate refresh", async () => {
+  const f = await fixture();
+  let cleanup = () => {};
+  try {
+    f.dispose();
+    let hidden = true;
+    Object.defineProperty(f.doc, "hidden", {
+      configurable: true,
+      get: () => hidden,
+    });
+    let reads = 0;
+    cleanup = installFooter({
+      isWeb: true,
+      hasAgent: () => true,
+      read: async () => {
+        reads++;
+        return { ...f.stats };
+      },
+      copy: () => copy,
+    });
+    await flush();
+    assert.equal(reads, 0, "hidden tab should skip initial tick");
+
+    hidden = false;
+    f.doc.dispatchEvent(new f.win.Event("visibilitychange"));
+    await flush();
+    assert.equal(reads, 1, "visibilitychange to visible should refresh immediately");
+    assert.ok(f.doc.querySelector("[data-harness-stats]"));
+  } finally {
+    cleanup();
+    f.cleanup();
+  }
+});
+
+test("subscribeAgents cold-start readiness wakes mounting immediately without waiting for 2s poll", async () => {
+  const f = await fixture();
+  let cleanup = () => {};
+  try {
+    f.dispose();
+    let ready = false;
+    let notifyAgents: () => void = () => {};
+    let reads = 0;
+    cleanup = installFooter({
+      isWeb: true,
+      hasAgent: (id) => ready && id === "agent-1",
+      subscribeAgents: (listener) => {
+        notifyAgents = listener;
+        return () => {
+          notifyAgents = () => {};
+        };
+      },
+      read: async () => {
+        reads++;
+        return { ...f.stats };
+      },
+      copy: () => copy,
+    });
+    await flush();
+    assert.equal(reads, 0);
+    assert.equal(f.doc.querySelector("[data-harness-stats]"), null);
+
+    ready = true;
+    notifyAgents();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    assert.equal(reads, 1);
+    assert.ok(f.doc.querySelector("[data-harness-stats]"));
+  } finally {
+    cleanup();
+    f.cleanup();
+  }
+});
+
+test("Empty turn-footer synced twice never self-references or throws", async () => {
+  const f = await turnFixture({
+    chatHtml: `<div data-history-row-id="empty-1" data-message-id="empty-1"><div data-testid="turn-footer"></div></div>`,
+    turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["empty-1"], totalTokens: 2500 })],
+  });
+  try {
+    const footerEl = f.doc.querySelector<HTMLElement>('[data-testid="turn-footer"]')!;
+    assert.equal(footerEl.querySelectorAll("[data-harness-turn-usage-button]").length, 1);
+
+    // Trigger a second syncTurnUsage by appending a sibling non-plugin node inside footerEl
+    const ping = f.doc.createElement("span");
+    ping.setAttribute("data-ping", "1");
+    footerEl.append(ping);
+    ping.remove();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await flush();
+
+    const buttons = footerEl.querySelectorAll("[data-harness-turn-usage-button]");
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].parentElement, footerEl);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("aria-hidden row sharing the same message ID never steals the turn button from the visible row", async () => {
+  const f = await turnFixture({
+    chatHtml: `
+      <div aria-hidden="true" data-history-row-id="dup-1" data-message-id="dup-1">
+        ${renderTurnFooterHtml({ timing: "Worked for 4s" })}
+      </div>
+      <div id="visible-row" data-history-row-id="dup-1" data-message-id="dup-1">
+        ${renderTurnFooterHtml({ timing: "Worked for 4s" })}
+      </div>
+    `,
+    turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["dup-1"], totalTokens: 4200 })],
+  });
+  try {
+    const hiddenRow = f.doc.querySelector('[aria-hidden="true"]')!;
+    const visibleRow = f.doc.querySelector("#visible-row")!;
+    assert.equal(hiddenRow.querySelector("[data-harness-turn-usage-button]"), null);
+    assert.ok(visibleRow.querySelector('[data-harness-turn-usage-button="1"]'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Open popup auto-closes when anchor scrolls out of viewport or out of visible agent-chat-scroll container", async () => {
+  let anchorTop = 400;
+  let anchorBottom = 424;
+  let scrollTop = 100;
+  let scrollBottom = 600;
+
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-1" aria-selected="true">Agent</button>
+        <div data-testid="agent-chat-scroll">
+          ${renderTurnFooterHtml({ rowId: "scroll-1", messageId: "scroll-1" })}
+        </div>
+        <div><div data-testid="message-input-root"><textarea></textarea></div></div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window;
+  const doc = win.document;
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      if (this.hasAttribute("data-harness-stats-popup")) {
+        return { left: 0, top: 0, bottom: 200, right: 400, width: 400, height: 200 };
+      }
+      if (this.getAttribute("data-testid") === "agent-chat-scroll") {
+        return {
+          left: 100,
+          right: 900,
+          top: scrollTop,
+          bottom: scrollBottom,
+          width: 800,
+          height: scrollBottom - scrollTop,
+        };
+      }
+      if (this.hasAttribute("data-harness-turn-usage-button")) {
+        return {
+          left: 200,
+          right: 340,
+          top: anchorTop,
+          bottom: anchorBottom,
+          width: 140,
+          height: anchorBottom - anchorTop,
+        };
+      }
+      return { left: 200, right: 360, top: 650, bottom: 674, width: 160, height: 24 };
+    },
+  });
+
+  const dispose = installFooter({
+    isWeb: true,
+    hasAgent: () => true,
+    read: async () => ({
+      ...emptyStats("codex"),
+      turns: 1,
+      steps: 1,
+      turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["scroll-1"], totalTokens: 5000 })],
+    }),
+    copy: () => fullCopy,
+  });
+
+  try {
+    await flush();
+    const button = doc.querySelector<HTMLButtonElement>('[data-harness-turn-usage-button="1"]')!;
+    const scrollEl = doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+
+    // Case 1: Anchor scrolls above the visible agent-chat-scroll top edge (still inside viewport 0..800)
+    button.click();
+    assert.ok(doc.querySelector('[role="dialog"]'));
+    anchorTop = 40;
+    anchorBottom = 64;
+    scrollEl.dispatchEvent(new win.Event("scroll", { bubbles: true }));
+    assert.equal(doc.querySelector('[role="dialog"]'), null);
+
+    // Case 2: Re-open inside bounds, then scroll anchor completely past viewport top (< 0)
+    anchorTop = 400;
+    anchorBottom = 424;
+    scrollTop = 0;
+    scrollBottom = 800;
+    button.click();
+    assert.ok(doc.querySelector('[role="dialog"]'));
+    anchorTop = -50;
+    anchorBottom = -26;
+    scrollEl.dispatchEvent(new win.Event("scroll", { bubbles: true }));
+    assert.equal(doc.querySelector('[role="dialog"]'), null);
+  } finally {
+    dispose();
+    win.close();
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("Async RPC resolving while scrollActive defers syncTurnUsage until scroll settles", async () => {
+  const dom = new JSDOM(
+    `<body>
+      <div data-testid="workspace-pane-main">
+        <button data-testid="workspace-tab-agent_agent-1" aria-selected="true">Agent</button>
+        <div data-testid="agent-chat-scroll">
+          ${renderTurnFooterHtml({ rowId: "defer-1", messageId: "defer-1" })}
+        </div>
+        <div><div data-testid="message-input-root"><textarea></textarea></div></div>
+      </div>
+    </body>`,
+    { pretendToBeVisual: true },
+  );
+  const win = dom.window;
+  const doc = win.document;
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win,
+    document: doc,
+    MutationObserver: win.MutationObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })) {
+    originalGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  Object.defineProperty(doc.documentElement, "clientWidth", { value: 1200 });
+  Object.defineProperty(doc.documentElement, "clientHeight", { value: 800 });
+  Object.defineProperty(win.HTMLElement.prototype, "getClientRects", {
+    value() {
+      return [this.getBoundingClientRect()];
+    },
+  });
+  Object.defineProperty(win.HTMLElement.prototype, "getBoundingClientRect", {
+    value() {
+      return { left: 200, right: 360, top: 600, bottom: 624, width: 160, height: 24 };
+    },
+  });
+
+  let resolveStats!: (stats: ReturnType<typeof emptyStats>) => void;
+  const pending = new Promise<ReturnType<typeof emptyStats>>((resolve) => {
+    resolveStats = resolve;
+  });
+
+  const dispose = installFooter({
+    isWeb: true,
+    hasAgent: () => true,
+    read: () => pending,
+    copy: () => fullCopy,
+  });
+
+  try {
+    const scrollEl = doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+    // Enter scroll-active window before RPC resolves
+    scrollEl.dispatchEvent(new win.Event("scroll", { bubbles: true }));
+
+    resolveStats({
+      ...emptyStats("codex"),
+      turns: 1,
+      steps: 4,
+      inputTokens: 3000,
+      outputTokens: 500,
+      turnUsages: [makeTurn({ turnNumber: 1, messageIds: ["defer-1"], totalTokens: 3500 })],
+    });
+    await flush();
+
+    // Footer text updates immediately, while turn button injection is deferred during active scroll
+    const activity = doc.querySelector('[data-harness-stats-button="activity"]')!;
+    assert.match(activity.textContent ?? "", /1 轮 4 步/);
+    assert.equal(
+      doc.querySelectorAll("[data-harness-turn-usage-button]").length,
+      0,
+      "turn usage sync must be deferred while scrollActive is true",
+    );
+
+    // After scroll settles (> 120ms), deferred sync injects the turn button
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await flush();
+    assert.equal(doc.querySelectorAll('[data-harness-turn-usage-button="1"]').length, 1);
+  } finally {
+    dispose();
+    win.close();
+    for (const [key, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});

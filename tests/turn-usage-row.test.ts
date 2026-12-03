@@ -11,6 +11,7 @@ import type {
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
 import contribute from "../index.server";
+import { SessionFold } from "../server/fold";
 import { SessionReader } from "../server/sessions";
 import { TurnUsagePublisher } from "../server/turn-usage-row";
 import { preferences, valuesSchema } from "../shared/preferences";
@@ -166,15 +167,15 @@ test("appends a schema-validated plugin item with cost for the exact completed t
         id: "turn-usage-1-provider-turn-1",
         kind: TURN_USAGE_ROW_KIND,
         version: TURN_USAGE_ROW_VERSION,
-        data: { turn: billed },
+        data: { turn: { ...billed, messageIds: [] } },
       },
     },
   ]);
-  assert.deepEqual(turnUsageRowSchema.parse(example.rows[0].item.data), { turn: billed });
+  assert.deepEqual(turnUsageRowSchema.parse(example.rows[0].item.data), { turn: { ...billed, messageIds: [] } });
 });
 
 test("retries when a recent historical turn is unchanged from the baseline", async () => {
-  const previous = turn({ completedAtMs: now - 500 });
+  const previous = turn({ startedAtMs: now - 3500, completedAtMs: now - 500 });
   const next = turn({ turnNumber: 2, turnId: "provider-turn-2" });
   const snapshots = [session(previous), session(previous), session(previous, next)];
   const sleeps: number[] = [];
@@ -194,7 +195,7 @@ test("retries when a recent historical turn is unchanged from the baseline", asy
 
   assert.deepEqual(readAgents, [agent.id, agent.id, agent.id]);
   assert.deepEqual(sleeps, [150]);
-  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: next }]);
+  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: { ...next, messageIds: [] } }]);
 });
 
 test("retries null snapshots and read failures and uses the configured default delays", async () => {
@@ -219,11 +220,11 @@ test("retries null snapshots and read failures and uses the configured default d
 
   assert.equal(reads, 5);
   assert.deepEqual(sleeps, [150, 350, 700]);
-  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: billed }]);
+  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: { ...billed, messageIds: [] } }]);
 });
 
 test("accepts changed provider identifiers or a fresh update to counters after the baseline", async (t) => {
-  const baseline = turn({ completedAtMs: now - 30_000 });
+  const baseline = turn({ startedAtMs: now - 31_000, completedAtMs: now - 30_000 });
   for (const [name, billed] of [
     ["provider turn ID", turn({ turnId: "changed-id", completedAtMs: null })],
     ["fresh counters", turn({ totalTokens: 140, outputTokens: 40, completedAtMs: now - 1_500 })],
@@ -235,7 +236,7 @@ test("accepts changed provider identifiers or a fresh update to counters after t
       await example.before("paseo-turn");
       example.setStats(session(billed));
       await example.after("paseo-turn");
-      assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: billed }]);
+      assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: { ...billed, messageIds: [] } }]);
     });
   }
 });
@@ -284,7 +285,7 @@ test("a new start immediately cancels the old retry and rejects a late completio
   await example.after("old-turn");
   assert.equal(example.rows.length, 0);
   await example.after("new-turn");
-  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: billed }]);
+  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: { ...billed, messageIds: [] } }]);
 });
 
 test("captures the start before settings resolve and skips a superseded completion", async () => {
@@ -317,7 +318,7 @@ test("a pending baseline does not delay an exact ID match or overwrite the next 
   oldBaseline.resolve(session(turn({ turnNumber: 9, turnId: second.turnId })));
   await oldStart;
   await example.after("paseo-turn-3");
-  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: first }, { turn: second }]);
+  assert.deepEqual(example.rows.map(({ item }) => item.data), [{ turn: { ...first, messageIds: [] } }, { turn: { ...second, messageIds: [] } }]);
 });
 
 test("honors the initial disabled setting and resumes on a subscribed update", async () => {
@@ -432,9 +433,9 @@ test("deduplicates older provider and hook IDs after later turns have published"
   assert.equal(example.rows.length, 2);
   await example.after("paseo-turn-3");
   assert.deepEqual(example.rows.map(({ item }) => item.data), [
-    { turn: first },
-    { turn: second },
-    { turn: third },
+    { turn: { ...first, messageIds: [] } },
+    { turn: { ...second, messageIds: [] } },
+    { turn: { ...third, messageIds: [] } },
   ]);
 });
 
@@ -471,20 +472,143 @@ test("ignores missing-agent append errors, logs other errors, and clears dedupli
   example.setStats(session(billed));
   await example.before(billed.turnId);
   await example.after(billed.turnId);
-  await example.after(billed.turnId);
   assert.equal(example.rows.length, 1);
   assert.equal(log.mock.callCount(), 0);
-
-  example.publisher.onAgentArchived(agent.id);
   await example.after(billed.turnId);
   assert.equal(example.rows.length, 2);
   assert.equal(log.mock.callCount(), 0);
 
-  example.publisher.onAgentArchived(agent.id);
   await example.after(billed.turnId);
   assert.equal(example.rows.length, 3);
   assert.equal(log.mock.callCount(), 1);
   assert.match(String(log.mock.calls[0].arguments[2]), /write failed/);
+  await example.after(billed.turnId);
+  await example.after(billed.turnId);
+  assert.equal(example.rows.length, 4);
+  example.publisher.onAgentArchived(agent.id);
+  await example.after(billed.turnId);
+  assert.equal(example.rows.length, 5);
+});
+
+test("waits for a tool turn to close before publishing and falls back on its last attempt", async (t) => {
+  for (const closes of [true, false]) {
+    await t.test(closes ? "final usage arrives" : "closure never arrives", async () => {
+      const fold = new SessionFold("codex");
+      const put = (type: string, time: number, payload: object) => fold.apply({
+        type, timestamp: new Date(now + time).toISOString(), payload: { turn_id: "tool-turn", ...payload },
+      });
+      const steps: number[] = [];
+      const example = fixture({
+        retryDelaysMs: [150, 350],
+        readStats: async () => fold.snapshot("gpt-5"),
+        sleep: async (ms) => {
+          steps.push(ms);
+          assert.equal(example.rows.length, 0);
+          if (closes && ms === 150) {
+            put("token_usage_record", 1500, {
+              response_id: "final", usage: { input_tokens: 100, output_tokens: 10 },
+            });
+            put("event_msg", 1600, { type: "task_complete" });
+          }
+        },
+      });
+      await example.before("paseo-turn");
+      put("event_msg", 0, { type: "task_started" });
+      put("token_usage_record", 1000, { response_id: "tool", usage: { input_tokens: 100, output_tokens: 10 } });
+      await example.after("paseo-turn");
+      assert.deepEqual(steps, closes ? [150] : [150, 350]);
+      assert.equal(example.rows.length, 1);
+      assert.equal(turnUsageRowSchema.parse(example.rows[0].item.data).turn.steps, closes ? 2 : 1);
+    });
+  }
+});
+
+test("a transient append failure retries the same stable row ID and clips only the timeline message IDs", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const billed = turn({ turnId: undefined, startedAtMs: null, messageIds: ["x".repeat(70_000)] });
+  let attempts = 0;
+  const example = fixture({
+    retryDelaysMs: [150],
+    sleep: async () => {},
+    append: async () => {
+      if (++attempts === 1) throw new Error("temporary write failure");
+      return { seq: 1, epoch: "epoch" };
+    },
+  });
+  await example.before("tool-turn");
+  example.setStats(session(billed));
+  await example.after("tool-turn");
+  await example.after("tool-turn");
+  assert.equal(log.mock.callCount(), 1);
+  assert.deepEqual(example.rows.map(({ item }) => item.id), [
+    `turn-usage-1-${now + 1000}`, `turn-usage-1-${now + 1000}`,
+  ]);
+  assert.deepEqual(turnUsageRowSchema.parse(example.rows[1].item.data).turn.messageIds, []);
+  assert.equal(billed.messageIds[0].length, 70_000);
+});
+
+test("after a failed baseline read only a fresh completion or an exact provider ID is eligible", async (t) => {
+  for (const [name, timestamp, exact, publishes] of [
+    ["older completion", now - 1001, false, false],
+    ["unknown completion", null, false, false],
+    ["fresh completion", now - 1000, false, true],
+    ["exact ID", now - 30_000, true, true],
+  ] as const) {
+    await t.test(name, async () => {
+      const billed = turn({ completedAtMs: timestamp });
+      let reads = 0;
+      const example = fixture({
+        readStats: async () => {
+          if (++reads === 1) throw new Error("temporary read failure");
+          return session(billed);
+        },
+      });
+      const id = exact ? billed.turnId! : "paseo-turn";
+      await example.before(id);
+      await example.after(id);
+      assert.equal(example.rows.length, publishes ? 1 : 0);
+    });
+  }
+});
+
+test("the baseline steps back when a fast turn was already logged and skips reads when disabled", async () => {
+  const prior = turn({ startedAtMs: now - 10_000, completedAtMs: now - 8000 });
+  const fast = turn({ turnNumber: 2, turnId: "fast", startedAtMs: now - 200, completedAtMs: now + 10 });
+  let reads = 0;
+  const example = fixture({
+    readSettings: async () => settingsState(false),
+    readStats: async () => {
+      reads++;
+      return session(prior, fast);
+    },
+  });
+  await example.publisher.start();
+  await example.before("paseo-disabled");
+  await example.after("paseo-disabled");
+  assert.equal(reads, 0);
+  example.changeSettings(true);
+  await example.before("paseo-fast");
+  await example.after("paseo-fast");
+  assert.equal(reads, 2);
+  assert.deepEqual(example.rows.map(({ item }) => item.id), ["turn-usage-2-fast"]);
+});
+
+test("publication deduplication evicts the least recently used row after 512 turns", async () => {
+  const example = fixture();
+  const after = async (n: number) => {
+    const turnId = `provider-${n}`;
+    example.setStats(session(turn({ turnNumber: n + 1, turnId })));
+    await example.after(turnId);
+  };
+  for (let n = 0; n < 512; n++) await after(n);
+  assert.equal(example.rows.length, 512);
+  await after(0);
+  await after(512);
+  await after(0);
+  assert.equal(example.rows.length, 513);
+  await after(1);
+  assert.equal(example.rows.length, 514);
+  assert.equal(example.rows[513].item.id, example.rows[1].item.id);
 });
 
 test("archiving aborts a retry even when the start hook did not run", async () => {
@@ -533,6 +657,10 @@ test("server wires the stats RPC and all lifecycle hooks and releases their reso
     },
   } as unknown as PluginServerContext;
   let available = false;
+  let refreshed = {
+    ...agent, persistence: { nativeHandle: "", sessionId: "session" },
+    runtimeInfo: { sessionId: "runtime" }, model: "gpt-5",
+  };
   let stats = session();
   const read = t.mock.method(SessionReader.prototype, "read", async () => stats);
   const clear = t.mock.method(SessionReader.prototype, "clear");
@@ -543,7 +671,7 @@ test("server wires the stats RPC and all lifecycle hooks and releases their reso
       agents: {
         ref: () => ({
           refresh: async () =>
-            available ? { agent: { ...agent, persistence: { nativeHandle: "session" }, model: "gpt-5" } } : null,
+            available ? { agent: refreshed } : null,
           timeline: { append },
         }),
       },
@@ -563,18 +691,26 @@ test("server wires the stats RPC and all lifecycle hooks and releases their reso
     const billed = turn({ turnId });
     await before({ agent, turnId }, context);
     stats = session(billed);
+    assert.deepEqual((await rpc({ agentId: agent.id }, context)).turnUsages[0].messageIds, ["message-1"]);
     const completion = { agent, turnId, outcome: completed, timeline: [] };
     await after(completion, context);
     assert.equal(append.mock.callCount(), 1);
-    assert.deepEqual(append.mock.calls[0].arguments[0].data, { turn: billed });
+    assert.deepEqual(append.mock.calls[0].arguments[0].data, { turn: { ...billed, messageIds: [] } });
     await archive({ agent, archivedAt: new Date(now).toISOString() }, context);
     await after(completion, context);
     assert.equal(append.mock.callCount(), 2);
+    refreshed = { ...refreshed, persistence: { nativeHandle: "bad/path", sessionId: "?" } };
+    await rpc({ agentId: agent.id }, context);
+    refreshed = { ...refreshed, provider: "claude" };
+    await rpc({ agentId: agent.id }, context);
+    const wrapped = 'plugin:{"version":1}';
+    refreshed = { ...refreshed, provider: "antigravity", persistence: { nativeHandle: " ", sessionId: wrapped } };
+    await rpc({ agentId: agent.id }, context);
     assert.deepEqual(read.mock.calls.map(({ arguments: args }) => args), [
-      ["codex", "session", agent.cwd, "gpt-5"],
-      ["codex", "session", agent.cwd, "gpt-5"],
-      ["codex", "session", agent.cwd, "gpt-5"],
-      ["codex", "session", agent.cwd, "gpt-5"],
+      ...Array.from({ length: 5 }, () => ["codex", "session", agent.cwd, "gpt-5"]),
+      ["codex", "runtime", agent.cwd, "gpt-5"],
+      ["claude", "runtime", agent.cwd, "gpt-5"],
+      ["antigravity", wrapped, agent.cwd, "gpt-5"],
     ]);
   } finally {
     await cleanup();
