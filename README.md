@@ -70,7 +70,7 @@ paseo plugin install "$PWD"
 - **Token 总量**：输入加输出。缓存读取、写入都属于输入，分别只计一次。
 - **缓存命中**：缓存读取 Token ÷ 全部输入 Token。
 - **模型用时与 TPS**：根据会话边界时间戳累计模型请求耗时；TPS 为可计时响应的输出 Token ÷ 模型耗时。时间戳允许时排除工具运行与用户等待时间，包含首字等待。
-- **TTFT**：新版 Codex 使用响应中模型输出项的 `started_at_ms` 与请求边界；Claude Code 需要首块为思考，且带 `thinkingDurationMs`。Antigravity 使用 CLI 记录的首 Token 耗时，模型用时为首 Token 耗时加流式生成耗时。只对条件满足的响应求平均，缺少样本显示 `—`。
+- **TTFT**：新版 Codex 使用响应中模型输出项的 `started_at_ms` 与请求边界；Claude Code 需要首块为思考，且带 `thinkingDurationMs`；Kimi Code 使用 `step.end` 事件中的 `llmFirstTokenLatencyMs`。Antigravity 使用 CLI 记录的首 Token 耗时，模型用时为首 Token 耗时加流式生成耗时。只对条件满足的响应求平均，缺少样本显示 `—`。
 - **按轮用量**：每轮仅汇总该轮带用量响应的 Token，未报告的可选字段直接隐藏；缓存命中保留 1 位小数，且部分命中不会进位为 100%。代理详情面板同步列出各轮明细。
 - **API 费用**：按模型官方 API 标准定价（含未缓存输入、缓存读取、缓存写入及长上下文阶梯价）按步累计计算单轮及整段会话费用；包含未定价步骤时标注部分定价提示，未定价模型自动省略费用显示。
 
@@ -83,7 +83,8 @@ paseo plugin install "$PWD"
 - Codex：`CODEX_HOME` 或 `~/.codex` 下的 `sessions/`。
 - Claude Code：`CLAUDE_CONFIG_DIR` 或 `~/.claude` 下的 `projects/`。
 - Antigravity：只读 `~/.gemini/antigravity-cli/conversations/<会话 ID>.db`，需要 daemon 支持 Node 内置 SQLite。使用 Antigravity CLI 1.5.13 的会话数据库验证。
-- 可见会话每两秒刷新。Codex 和 Claude Code 日志增量读取，Antigravity 数据库有变化时才重新汇总。
+- Kimi Code：`KIMI_CODE_HOME` 或 `~/.kimi-code` 下的 `sessions/*/session_<id>/agents/*/wire.jsonl`，同一会话的多个 agent 文件合并统计。使用 Kimi Code 2.10.0 的会话日志验证。
+- 可见会话每两秒刷新。Codex、Claude Code 和 Kimi Code 日志增量读取，Antigravity 数据库有变化时才重新汇总。
 - 桌面页脚使用 DOM 适配。Paseo 更改输入框结构后，可能需要更新插件。
 
 ## 开发

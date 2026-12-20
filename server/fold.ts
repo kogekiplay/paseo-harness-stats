@@ -297,9 +297,10 @@ export class SessionFold {
     messages: Map<string, boolean | undefined>;
     latest: string | undefined;
   }>();
+  private kimiModel: string | null = null;
   private previousSnapshot?: { turns: TurnUsage[]; cost: Stats["cost"] };
 
-  constructor(readonly provider: "codex" | "claude", private fallbackModel?: string | null) {
+  constructor(readonly provider: "codex" | "claude" | "kimi", private fallbackModel?: string | null) {
     this.counters = emptyStats(provider);
   }
 
@@ -386,7 +387,87 @@ export class SessionFold {
   apply(value: unknown) {
     const row = record(value);
     if (this.provider === "codex") this.codex(row);
-    else this.claudeRow(row);
+    else if (this.provider === "claude") this.claudeRow(row);
+    else this.kimiRow(row);
+  }
+
+  /** Kimi records each model call once, as a step.end event with its own usage. */
+  private static kimiTurnId(value: unknown): string | null {
+    return typeof value === "number" ? String(value) : typeof value === "string" ? value : null;
+  }
+
+  private kimiRow(row: RecordValue) {
+    const at = reportedCount(row.time);
+    if (row.type === "usage.record") {
+      const model = modelName(row.model) || modelName(record(row.replyModel).model);
+      if (model) this.kimiModel = model;
+      return;
+    }
+    if (row.type === "turn.prompt") {
+      const turnId = SessionFold.kimiTurnId(row.turnId);
+      if (!turnId) return;
+      const turn = this.usageTurn(turnId);
+      turn.start(at ?? null);
+      turn.setClosed(false);
+      return;
+    }
+    if (row.type === "turn.ended") {
+      const turnId = SessionFold.kimiTurnId(row.turnId);
+      if (!turnId) return;
+      const turn = this.usageTurn(turnId);
+      const models = [record(row.replyModel).model, ...(Array.isArray(row.modelSteps)
+        ? row.modelSteps.map((step) => record(step).model)
+        : [])];
+      for (const model of models) turn.addModel(model);
+      turn.complete(at ?? null);
+      turn.setClosed(true);
+      return;
+    }
+    if (row.type !== "context.append_loop_event") return;
+    const event = record(row.event);
+    if (event.type === "tool.call") {
+      if (typeof event.toolCallId === "string" && at !== undefined) this.pendingTools.set(event.toolCallId, at);
+      return;
+    }
+    if (event.type === "tool.result") {
+      if (typeof event.toolCallId === "string" && at !== undefined) this.finishTool(event.toolCallId, at);
+      return;
+    }
+    if (event.type !== "step.end") return;
+    const turnId = SessionFold.kimiTurnId(event.turnId);
+    if (!turnId) return;
+    const usage = record(event.usage);
+    const uncachedInputTokens = reportedCount(usage.inputOther);
+    const cachedTokens = reportedCount(usage.inputCacheRead);
+    const cacheWriteTokens = reportedCount(usage.inputCacheCreation);
+    const outputTokens = reportedCount(usage.output);
+    if (uncachedInputTokens === undefined && outputTokens === undefined) return;
+    const turn = this.usageTurn(turnId);
+    if (typeof event.messageId === "string") turn.addMessage(event.messageId);
+    this.recordStep(turn, {
+      uncachedInputTokens: uncachedInputTokens ?? 0,
+      outputTokens: outputTokens ?? 0,
+      cachedTokens,
+      cacheWriteTokens,
+      model: this.kimiModel ?? this.fallbackModel,
+      timestampMs: at ?? null,
+    });
+    turn.complete(at ?? null);
+    this.recordKimiTiming(outputTokens ?? 0, event);
+  }
+
+  private recordKimiTiming(output: number, event: RecordValue) {
+    if (output <= 0) return;
+    const ttft = reportedCount(event.llmFirstTokenLatencyMs);
+    const decode = reportedCount(event.llmServerDecodeMs);
+    const ms = (ttft ?? 0) + (decode ?? 0);
+    if (ms < 100 || ms > 3_600_000) return;
+    this.counters.modelMs += ms;
+    this.counters.timedOutputTokens += output;
+    if (ttft !== undefined && ttft > 0 && ttft <= ms) {
+      this.counters.ttftMs += ttft;
+      this.counters.ttftSteps++;
+    }
   }
 
   private legacyCount(turn: TurnUsageAccumulator, p: RecordValue, at: number, timestampMs: number | null) {
