@@ -32,7 +32,7 @@ const datedRates = (effectiveAtMs: number, earlier: ResolvedModelPricing, later:
 
 const schedules: [string[], PricingSchedule][] = [
   // OpenAI
-  [["gpt-6.2-astra"], openAiLongRates(8, 0.4, 40)],
+  [["gpt-6.3-astra", "gpt-6.2-astra"], openAiLongRates(8, 0.4, 40)],
   [["gpt-6-astra"], openAiLongRates(10, 1, 50)],
   [["gpt-6.2-sol", "gpt-6.1-sol"], openAiLongRates(2, 0.1, 10)],
   [["gpt-6.1-terra"], openAiLongRates(1, 0.05, 5)],
@@ -61,8 +61,8 @@ const schedules: [string[], PricingSchedule][] = [
   [["claude-fable-5-2", "claude-mythos-5-2"], claudeRates(8, 0.2, 40)],
   [["claude-fable-5-1", "claude-mythos-5-1"], claudeRates(10, 0.25, 50)],
   [["claude-fable-5", "claude-mythos-5"], claudeRates(10, 1, 50)],
-  [["claude-opus-5-5"], claudeRates(4, 0.2, 20)],
-  [["claude-sonnet-5-5"], claudeRates(2, 0.1, 10)],
+  [["claude-opus-5-6", "claude-opus-5-5"], claudeRates(4, 0.2, 20)],
+  [["claude-sonnet-5-6", "claude-sonnet-5-5"], claudeRates(2, 0.1, 10)],
   [["claude-haiku-5-5"], contextRates(100_000, claudeRates(0.1, 0.01, 0.5), claudeRates(0.5, 0.05, 2.5))],
   [["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"], claudeRates(5, 0.5, 25)],
   [["claude-sonnet-5"], claudeRates(2, 0.2, 10)],
@@ -72,7 +72,7 @@ const schedules: [string[], PricingSchedule][] = [
   [["claude-3-5-haiku"], claudeRates(0.8, 0.08, 4)],
   // Gemini
   [["gemini-4-neon"], rates(3, 0.15, 15)],
-  [["gemini-4-hydrogen"], rates(1.5, 0.075, 7.5)],
+  [["gemini-helium", "gemini-4-hydrogen"], rates(1.5, 0.075, 7.5)],
   [["gemini-4-argon", "gemini-4-carbon"], datedRates(Date.UTC(2026, 11, 1), rates(2, 0.1, 10), rates(4, 0.2, 20))],
   [["gemini-3.8-flash"], datedRates(Date.UTC(2027, 0, 1), rates(0.75, 0.075, 3.75), rates(1.5, 0.15, 7.5))],
   [["gemini-3.1-pro", "gemini-3-pro"], contextRates(200_000, rates(2, 0.2, 12), rates(4, 0.4, 18))],
@@ -82,7 +82,7 @@ const schedules: [string[], PricingSchedule][] = [
   [["gemini-2.5-flash"], rates(0.3, 0.03, 2.5)],
   [["gemini-2.5-flash-lite"], rates(0.1, 0.01, 0.4)],
   // DeepSeek
-  [["deepseek-v4-pro"], rates(1.32, 0.044, 3.96)],
+  [["deepseek-pro", "deepseek-v4-pro"], rates(1.32, 0.044, 3.96)],
   [["deepseek-flash", "deepseek-v4.1-flash"], rates(0.3, 0.006, 1.2)],
 ];
 

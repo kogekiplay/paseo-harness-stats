@@ -9,10 +9,13 @@ import { costBreakdownSchema, turnUsageSchema } from "../shared/stats";
 test("Pricing strips provider routes, Claude version dots, context windows and stacked suffixes", () => {
   const cases = [
     [" auto/GPT-6.2-SOL ", "gpt-6.2-sol"],
+    ["codex/gpt-6.3-astra", "gpt-6.3-astra"],
     ["codex/gpt-6.2-sol", "gpt-6.2-sol"],
     ["openai/gpt-5.4-2026-03-05", "gpt-5.4"],
     ["claude-opus-4-6[1m]", "claude-opus-4-6"],
     ["anthropic/claude-opus-5.5[1M]", "claude-opus-5-5"],
+    ["claude-opus-5.6[1m]", "claude-opus-5-6"],
+    ["claude-sonnet-5.6", "claude-sonnet-5-6"],
     ["claude-sonnet-4.6", "claude-sonnet-4-6"],
     ["claude-sonnet-4-5-20250929", "claude-sonnet-4-5"],
     ["us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5"],
@@ -20,8 +23,10 @@ test("Pricing strips provider routes, Claude version dots, context windows and s
     ["vertex/claude-sonnet-4-5@20250929", "claude-sonnet-4-5"],
     ["gemini-2.5-pro-preview-05-06", "gemini-2.5-pro"],
     ["google/models/gemini-4-neon", "gemini-4-neon"],
+    ["google/models/gemini-helium-preview", "gemini-helium"],
     ["gemini-4-argon-trial", "gemini-4-argon"],
     ["gemini-3-pro-preview-20251118-exp-latest", "gemini-3-pro"],
+    ["deepseek-pro", "deepseek-pro"],
     ["deepseek-v4-pro-0813", "deepseek-v4-pro"],
     ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"],
     ["gpt-5.1-codex-max", "gpt-5.1-codex-max"],
@@ -38,6 +43,7 @@ test("Standard rates preserve the exact catalog and provider-specific cache disc
     ({ uncachedInput, cachedInput, output });
   const opus = { ...rates(4, 0.2, 20), cacheWrite5m: 5, cacheWrite1h: 8 };
   const cases = [
+    ["gpt-6.3-astra", rates(8, 0.4, 40)],
     ["gpt-6.2-astra", rates(8, 0.4, 40)],
     ["gpt-6-astra", rates(10, 1, 50)],
     ["gpt-6.1-sol", rates(2, 0.1, 10)],
@@ -57,17 +63,21 @@ test("Standard rates preserve the exact catalog and provider-specific cache disc
     ["o4-mini", rates(1.1, 0.275, 4.4)],
     ["gpt-4.1-nano", rates(0.1, 0.025, 0.4)],
     ["gpt-4o-mini", rates(0.15, 0.075, 0.6)],
+    ["claude-opus-5-6", opus],
     ["claude-opus-5.5", opus],
+    ["claude-sonnet-5-6", { ...rates(2, 0.1, 10), cacheWrite5m: 2.5, cacheWrite1h: 4 }],
     ["claude-mythos-5-2", { ...rates(8, 0.2, 40), cacheWrite5m: 10, cacheWrite1h: 16 }],
     ["claude-fable-5-1", { ...rates(10, 0.25, 50), cacheWrite5m: 12.5, cacheWrite1h: 20 }],
     ["claude-fable-5", { ...rates(10, 1, 50), cacheWrite5m: 12.5, cacheWrite1h: 20 }],
     ["claude-sonnet-4.6", { ...rates(3, 0.3, 15), cacheWrite5m: 3.75, cacheWrite1h: 6 }],
     ["claude-opus-4-6[1m]", { ...rates(5, 0.5, 25), cacheWrite5m: 6.25, cacheWrite1h: 10 }],
     ["gemini-4-neon", rates(3, 0.15, 15)],
+    ["gemini-helium", rates(1.5, 0.075, 7.5)],
     ["gemini-4-hydrogen", rates(1.5, 0.075, 7.5)],
     ["gemini-3-flash", rates(0.5, 0.05, 3)],
     ["gemini-3.1-flash-lite", rates(0.25, 0.025, 1.5)],
     ["gemini-2.5-flash", rates(0.3, 0.03, 2.5)],
+    ["deepseek-pro", rates(1.32, 0.044, 3.96)],
     ["deepseek-v4-pro-0813", rates(1.32, 0.044, 3.96)],
     ["deepseek-flash", rates(0.3, 0.006, 1.2)],
   ] as const;
@@ -75,11 +85,13 @@ test("Standard rates preserve the exact catalog and provider-specific cache disc
     assert.deepEqual(resolveModelPricing(model), expected, model);
   }
   assert.deepEqual(resolveModelPricing("claude-opus-5.5", { promptTokens: 999_999 }), opus);
+  assert.deepEqual(resolveModelPricing("gemini-helium", { promptTokens: 500_000 }), rates(1.5, 0.075, 7.5));
 });
 
 test("Long context boundaries use the combined prompt tokens of one request", () => {
   for (const [model, boundary, short, long] of [
     ["gpt-6.2-sol", 272_000, [2, 0.1, 10], [4, 0.2, 15]],
+    ["gpt-6.3-astra", 272_000, [8, 0.4, 40], [16, 0.8, 60]],
     ["gpt-6.2-astra", 272_000, [8, 0.4, 40], [16, 0.8, 60]],
     ["gpt-5.4", 272_000, [2.5, 0.25, 15], [5, 0.5, 22.5]],
     ["gpt-5.5-pro", 272_000, [30, 30, 180], [60, 60, 270]],
@@ -180,7 +192,10 @@ test("Step prices charge 5-minute, 1-hour, and unclassified writes at their resp
 
 test("Unknown, missing and malformed usage cannot produce a guessed price", () => {
   const step = { uncachedInputTokens: 2, outputTokens: 3 };
-  for (const model of ["gpt-oss-120b-medium", "gemini-pro-orchestrator-neon", "private/model-preview", "gpt-5.4-ultra", ""]) {
+  for (const model of [
+    "gpt-oss-120b-medium", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+    "private/model-preview", "gpt-5.4-ultra", "",
+  ]) {
     assert.equal(resolveModelPricing(model), null);
     assert.equal(priceStep({ ...step, model }), null);
   }
