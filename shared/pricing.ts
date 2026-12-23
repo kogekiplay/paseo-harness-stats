@@ -96,6 +96,7 @@ export function normalizeModelId(raw: string): string {
     .replace(/\[\d+[km]?\]$/, "")
     .replace(/^(?:[a-z]{2}\.)?anthropic\./, "")
     .replace(/-v\d+:\d+$/, "")
+    .replace(/-\d+[km]$/, "")
     .replace(/@(?=\d)/, "-");
   if (pricingByModel.has(model)) return model;
   if (model.startsWith("claude-")) model = model.replace(/(\d)\.(?=\d)/g, "$1-");

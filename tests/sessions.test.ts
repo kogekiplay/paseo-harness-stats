@@ -211,7 +211,7 @@ test("concurrent cold reads leave only 32 idle cache entries", async (t) => {
   const reader = new SessionReader({ codex: root, claude: root });
   const results = await Promise.all(ids.map((id) => reader.read("claude", id, "/x")));
   assert.ok(results.every(({ steps }) => steps === 1));
-  assert.equal((reader as unknown as { cache: Map<string, unknown> }).cache.size, 32);
+  assert.equal((reader as unknown as { follower: { cache: Map<string, unknown> } }).follower.cache.size, 32);
 });
 
 test("Codex selects the latest active rollout and can find a new session after one second", async (t) => {
